@@ -12,15 +12,17 @@ import {
   XCircle,
 } from "lucide-react";
 import { formatPdfTotal, toInputDate, toSlashDate } from "@/lib/currency";
+import { convertToInr, getRateToInr } from "@/lib/fxRates";
 import {
   evaluatePayoneerProofMatch,
   extractCandidatePayoneerId,
 } from "@/lib/proofMatcher";
-import { InvoiceRecord } from "@/types/invoice";
+import { FxRatesSnapshot, InvoiceRecord } from "@/types/invoice";
 
 interface PayoneerProofModalProps {
   invoice: InvoiceRecord;
   todayYmd: string;
+  fxRates?: FxRatesSnapshot | null;
   onClose: () => void;
   onCompleted: (invoices: InvoiceRecord[], message: string) => void;
 }
@@ -28,6 +30,7 @@ interface PayoneerProofModalProps {
 export function PayoneerProofModal({
   invoice,
   todayYmd,
+  fxRates,
   onClose,
   onCompleted,
 }: PayoneerProofModalProps) {
@@ -45,8 +48,15 @@ export function PayoneerProofModal({
       ? toInputDate(invoice.paymentReceivedDate)
       : toInputDate(todayYmd)
   );
+  const liveInrEstimate = convertToInr(
+    invoice.totalAmount,
+    invoice.currency,
+    fxRates
+  );
   const [inrAmount, setInrAmount] = useState(
-    invoice.receivedInrAmount ? String(invoice.receivedInrAmount) : ""
+    invoice.receivedInrAmount
+      ? String(invoice.receivedInrAmount)
+      : String(liveInrEstimate)
   );
 
   const [submitting, setSubmitting] = useState(false);
@@ -359,16 +369,27 @@ export function PayoneerProofModal({
             </div>
 
             <div>
-              <label className="block font-semibold text-slate-700">
-                Net INR Credited in Bank (₹)
-              </label>
+              <div className="flex items-center justify-between gap-1">
+                <label className="block font-semibold text-slate-700">
+                  Net INR Credited in Bank (₹)
+                </label>
+                {invoice.currency !== "INR" ? (
+                  <button
+                    type="button"
+                    onClick={() => setInrAmount(String(liveInrEstimate))}
+                    className="text-[10px] font-semibold text-[#1F2A8A] underline"
+                  >
+                    Live FX ≈ ₹{liveInrEstimate.toLocaleString("en-IN")}
+                  </button>
+                ) : null}
+              </div>
               <input
                 type="number"
                 step="0.01"
                 min={0}
                 value={inrAmount}
                 onChange={(e) => setInrAmount(e.target.value)}
-                placeholder="e.g. 64500"
+                placeholder={`1 ${invoice.currency} = ₹${getRateToInr(invoice.currency, fxRates).toFixed(2)}`}
                 className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 px-3 py-2 font-mono text-sm font-bold"
               />
             </div>

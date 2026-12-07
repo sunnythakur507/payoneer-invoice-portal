@@ -127,3 +127,10 @@ export function toInputDate(slashDate: string): string {
 export function toSlashDate(dashDate: string): string {
   return dashDate.replaceAll("-", "/");
 }
+
+/** Escapes CSV spreadsheet formula triggers (=, +, -, @, tab, cr) and quotes safely. */
+export function csvSafe(raw: string | number | null | undefined): string {
+  const str = String(raw ?? "");
+  const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+  return `"${safe.replaceAll('"', '""')}"`;
+}

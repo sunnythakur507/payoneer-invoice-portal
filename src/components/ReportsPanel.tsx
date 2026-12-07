@@ -1,13 +1,15 @@
 "use client";
 
 import React, { useMemo, useState } from "react";
-import { Download, FileSpreadsheet } from "lucide-react";
+import { Download, FileSpreadsheet, RefreshCw } from "lucide-react";
 import { SelectDropdown } from "@/components/SelectDropdown";
-import { formatPdfTotal } from "@/lib/currency";
+import { csvSafe, formatPdfTotal } from "@/lib/currency";
+import { resolveInvoiceInr } from "@/lib/fxRates";
 import { downloadFinancialReportPdf } from "@/lib/reportPdf";
 import {
   ClientCompany,
   CurrencyCode,
+  FxRatesSnapshot,
   InvoiceRecord,
   IssuerProfile,
 } from "@/types/invoice";
@@ -16,7 +18,10 @@ interface ReportsPanelProps {
   profile: IssuerProfile;
   companies: ClientCompany[];
   invoices: InvoiceRecord[];
+  fxRates?: FxRatesSnapshot | null;
   todayYmd: string;
+  onRefreshFx?: () => void;
+  refreshingFx?: boolean;
 }
 
 const MONTH_NAMES = [
@@ -50,7 +55,10 @@ export function ReportsPanel({
   profile,
   companies,
   invoices,
+  fxRates,
   todayYmd,
+  onRefreshFx,
+  refreshingFx,
 }: ReportsPanelProps) {
   const currentYear = todayYmd.slice(0, 4) || "2026";
   const [selectedYear, setSelectedYear] = useState<string>(currentYear);
@@ -74,23 +82,51 @@ export function ReportsPanel({
     return Array.from(names).sort();
   }, [companies, invoices]);
 
+  const resolveInvoiceCompany = useMemo(() => {
+    const byId = new Map(companies.map((c) => [c.id, c]));
+    return (inv: InvoiceRecord) => {
+      const matched =
+        (inv.companyId && byId.get(inv.companyId)) ||
+        companies.find(
+          (c) =>
+            c.name.trim().toLowerCase() === inv.clientCompany.trim().toLowerCase()
+        );
+      return matched
+        ? { key: matched.id, name: matched.name }
+        : {
+            key: inv.clientCompany.trim().toLowerCase(),
+            name: inv.clientCompany,
+          };
+    };
+  }, [companies]);
+
   const filtered = useMemo(() => {
     return invoices.filter((inv) => {
       const ym = extractYearMonth(inv);
       if (selectedYear !== "all" && ym.year !== selectedYear) return false;
       if (selectedMonth !== "all" && ym.month !== selectedMonth) return false;
-      if (
-        selectedCompany !== "all" &&
-        inv.clientCompany.toLowerCase() !== selectedCompany.toLowerCase()
-      ) {
-        return false;
+      if (selectedCompany !== "all") {
+        const resolved = resolveInvoiceCompany(inv);
+        if (
+          inv.clientCompany.toLowerCase() !== selectedCompany.toLowerCase() &&
+          resolved.name.toLowerCase() !== selectedCompany.toLowerCase()
+        ) {
+          return false;
+        }
       }
       if (statusScope === "completed" && inv.paymentStatus !== "completed") {
         return false;
       }
       return true;
     });
-  }, [invoices, selectedYear, selectedMonth, selectedCompany, statusScope]);
+  }, [
+    invoices,
+    selectedYear,
+    selectedMonth,
+    selectedCompany,
+    statusScope,
+    resolveInvoiceCompany,
+  ]);
 
   const report = useMemo(() => {
     const curMap = new Map<
@@ -114,13 +150,16 @@ export function ReportsPanel({
 
     let totalHours = 0;
     let totalInrSettled = 0;
+    let totalInrLive = 0;
     let completedInvoices = 0;
 
     for (const inv of filtered) {
       totalHours += inv.totalHours;
+      const fx = resolveInvoiceInr(inv, fxRates);
+      totalInrLive += fx.inr;
       if (inv.paymentStatus === "completed") {
         completedInvoices += 1;
-        totalInrSettled += inv.receivedInrAmount || 0;
+        totalInrSettled += fx.inr;
       }
 
       const cRow = curMap.get(inv.currency) || {
@@ -136,9 +175,10 @@ export function ReportsPanel({
       }
       curMap.set(inv.currency, cRow);
 
-      // Company breakdown
-      const compRow = compMap.get(inv.clientCompany) || {
-        name: inv.clientCompany,
+      // Company breakdown (matched identically to Companies tab)
+      const resolvedComp = resolveInvoiceCompany(inv);
+      const compRow = compMap.get(resolvedComp.key) || {
+        name: resolvedComp.name,
         count: 0,
         hours: 0,
         inr: 0,
@@ -146,14 +186,12 @@ export function ReportsPanel({
       };
       compRow.count += 1;
       compRow.hours += inv.totalHours;
-      if (inv.paymentStatus === "completed") {
-        compRow.inr += inv.receivedInrAmount || 0;
-      }
+      compRow.inr += fx.inr;
       compRow.byCurrency.set(
         inv.currency,
         (compRow.byCurrency.get(inv.currency) || 0) + inv.totalAmount
       );
-      compMap.set(inv.clientCompany, compRow);
+      compMap.set(resolvedComp.key, compRow);
 
       // Monthly bucket
       const { month } = extractYearMonth(inv);
@@ -165,9 +203,7 @@ export function ReportsPanel({
       };
       mRow.count += 1;
       mRow.hours += inv.totalHours;
-      if (inv.paymentStatus === "completed") {
-        mRow.inr += inv.receivedInrAmount || 0;
-      }
+      mRow.inr += fx.inr;
       mRow.foreignSummary.set(
         inv.currency,
         (mRow.foreignSummary.get(inv.currency) || 0) + inv.totalAmount
@@ -195,12 +231,13 @@ export function ReportsPanel({
     return {
       totalHours,
       totalInrSettled,
+      totalInrLive,
       completedInvoices,
       currencyTotals,
       companyBreakdown,
       monthlyMap,
     };
-  }, [filtered]);
+  }, [filtered, fxRates, resolveInvoiceCompany]);
 
   const lifetimeAndYearlyByCompany = useMemo(() => {
     interface YearRow {
@@ -223,9 +260,9 @@ export function ReportsPanel({
 
     const map = new Map<string, Omit<CompanyLedger, "years"> & { yearMap: Map<string, YearRow> }>();
 
-    // Seed all known companies so even 0-invoice companies appear if needed
+    // Seed all known companies by id so invoices linked via companyId aggregate under the exact same company as the Companies tab
     for (const c of companies) {
-      map.set(c.name.toLowerCase(), {
+      map.set(c.id, {
         companyName: c.name,
         count: 0,
         hours: 0,
@@ -240,9 +277,9 @@ export function ReportsPanel({
       if (statusScope === "completed" && inv.paymentStatus !== "completed") {
         continue;
       }
-      const key = inv.clientCompany.trim().toLowerCase();
-      const entry = map.get(key) || {
-        companyName: inv.clientCompany,
+      const resolved = resolveInvoiceCompany(inv);
+      const entry = map.get(resolved.key) || {
+        companyName: resolved.name,
         count: 0,
         hours: 0,
         lifetimeInr: 0,
@@ -261,10 +298,13 @@ export function ReportsPanel({
         pendingByCurrency: new Map(),
       };
 
+      const fx = resolveInvoiceInr(inv, fxRates);
       entry.count += 1;
       entry.hours += inv.totalHours;
+      entry.lifetimeInr += fx.inr;
       yr.count += 1;
       yr.hours += inv.totalHours;
+      yr.inr += fx.inr;
 
       if (inv.paymentStatus === "completed") {
         entry.paidByCurrency.set(
@@ -275,9 +315,6 @@ export function ReportsPanel({
           inv.currency,
           (yr.paidByCurrency.get(inv.currency) || 0) + inv.totalAmount
         );
-        const inrVal = inv.receivedInrAmount || 0;
-        entry.lifetimeInr += inrVal;
-        yr.inr += inrVal;
       } else {
         entry.pendingByCurrency.set(
           inv.currency,
@@ -290,7 +327,7 @@ export function ReportsPanel({
       }
 
       entry.yearMap.set(year, yr);
-      map.set(key, entry);
+      map.set(resolved.key, entry);
     }
 
     return Array.from(map.values())
@@ -306,7 +343,7 @@ export function ReportsPanel({
         ),
       }))
       .sort((a, b) => b.lifetimeInr - a.lifetimeInr || b.count - a.count);
-  }, [invoices, companies, statusScope]);
+  }, [invoices, companies, statusScope, fxRates, resolveInvoiceCompany]);
 
   const periodLabel =
     selectedYear === "all"
@@ -314,12 +351,6 @@ export function ReportsPanel({
       : selectedMonth === "all"
         ? `Full Year ${selectedYear}`
         : `${MONTH_NAMES.find((m) => m.num === selectedMonth)?.label || selectedMonth} ${selectedYear}`;
-
-  const csvSafe = (raw: string | number | null | undefined) => {
-    const str = String(raw ?? "");
-    const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
-    return `"${safe.replaceAll('"', '""')}"`;
-  };
 
   const handleDownloadCsv = () => {
     const headers = [
@@ -334,7 +365,7 @@ export function ReportsPanel({
       "Payment Status",
       "Payoneer Ref",
       "Received Date",
-      "INR Settled",
+      "INR Value (Settled/Live FX)",
     ];
     const rows = filtered.map((inv) =>
       [
@@ -349,7 +380,7 @@ export function ReportsPanel({
         inv.paymentStatus,
         csvSafe(inv.payoneerRef),
         csvSafe(inv.paymentReceivedDate || ""),
-        inv.receivedInrAmount ?? "",
+        resolveInvoiceInr(inv, fxRates).inr,
       ].join(",")
     );
     const csv = [headers.join(","), ...rows].join("\n");
@@ -376,6 +407,20 @@ export function ReportsPanel({
         </div>
 
         <div className="flex flex-wrap gap-2">
+          {onRefreshFx ? (
+            <button
+              type="button"
+              disabled={refreshingFx}
+              onClick={onRefreshFx}
+              className="inline-flex min-h-[40px] items-center gap-1.5 rounded-lg border border-slate-200 bg-white px-3.5 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshingFx ? "animate-spin" : ""}`}
+              />
+              <span>{refreshingFx ? "Refreshing FX..." : "Live FX Rates"}</span>
+            </button>
+          ) : null}
+
           <button
             type="button"
             onClick={handleDownloadCsv}
@@ -394,7 +439,10 @@ export function ReportsPanel({
                   selectedCompany === "all" ? "All Companies" : selectedCompany,
                 currencyTotals: report.currencyTotals,
                 totalHours: report.totalHours,
-                totalInrSettled: report.totalInrSettled,
+                totalInrSettled:
+                  statusScope === "completed"
+                    ? report.totalInrSettled
+                    : report.totalInrLive,
                 companyBreakdown: report.companyBreakdown,
                 invoices: filtered,
               })
@@ -495,13 +543,16 @@ export function ReportsPanel({
       <div className="grid gap-4 sm:grid-cols-3">
         <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 p-5">
           <p className="text-[11px] font-semibold uppercase tracking-wider text-emerald-800">
-            Total INR Earned ({periodLabel})
+            Total INR Value ({periodLabel})
           </p>
           <p className="mt-1.5 font-mono text-2xl font-bold text-emerald-950">
-            ₹{report.totalInrSettled.toLocaleString("en-IN")}
+            ₹{report.totalInrLive.toLocaleString("en-IN")}
           </p>
           <p className="mt-1 text-xs text-emerald-800">
-            From {report.completedInvoices} Payoneer completed invoices
+            Settled: ₹{report.totalInrSettled.toLocaleString("en-IN")} ({report.completedInvoices} paid)
+            {report.totalInrLive > report.totalInrSettled
+              ? ` • +₹${(report.totalInrLive - report.totalInrSettled).toLocaleString("en-IN")} live FX pend`
+              : ""}
           </p>
         </div>
 
@@ -678,8 +729,12 @@ export function ReportsPanel({
                         ₹{comp.lifetimeInr.toLocaleString("en-IN")}
                       </p>
                       <p className="text-[11px] font-semibold text-slate-800">
-                        {paidStr || "0"}
-                        {pendStr ? ` (+${pendStr} pend)` : ""}
+                        {paidStr || (pendStr ? "Paid: None" : "No bills yet")}
+                        {pendStr
+                          ? paidStr
+                            ? ` (+${pendStr} pend)`
+                            : ` • ${pendStr} pend`
+                          : ""}
                       </p>
                     </div>
                   </div>

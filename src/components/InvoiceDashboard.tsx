@@ -13,6 +13,7 @@ import {
   LogOut,
   Pencil,
   Plus,
+  RefreshCw,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -26,16 +27,19 @@ import { ReportsPanel } from "@/components/ReportsPanel";
 import { SecurityAndSettingsPanel } from "@/components/SecurityAndSettingsPanel";
 import { SelectDropdown } from "@/components/SelectDropdown";
 import {
+  csvSafe,
   formatNumberDisplay,
   formatPdfTotal,
   PAYMENT_STATUS_META,
 } from "@/lib/currency";
+import { resolveInvoiceInr } from "@/lib/fxRates";
 import { downloadInvoicePdf } from "@/lib/invoicePdf";
 import {
   AdminUserPublic,
   BootstrapPayload,
   ClientCompany,
   CurrencyCode,
+  FxRatesSnapshot,
   InvoiceLineItem,
   InvoiceRecord,
   IssuerProfile,
@@ -76,6 +80,8 @@ export function InvoiceDashboard({
   const [passkeys, setPasskeys] = useState<PasskeyDevicePublic[]>(
     initialData.passkeys || []
   );
+  const [fxRates, setFxRates] = useState<FxRatesSnapshot>(initialData.fxRates);
+  const [refreshingFx, setRefreshingFx] = useState(false);
 
   const [activeTab, setActiveTab] = useState<DashboardTab>("invoices");
   const [selectedId, setSelectedId] = useState<string>(
@@ -171,15 +177,18 @@ export function InvoiceDashboard({
     let completedCount = 0;
     let pendingCount = 0;
     let inrSettled = 0;
+    let inrLiveTotal = 0;
 
     for (const inv of invoices) {
       totalHours += inv.totalHours;
+      const fx = resolveInvoiceInr(inv, fxRates);
+      inrLiveTotal += fx.inr;
       if (inv.paymentStatus === "completed") {
         completedCount += 1;
         completedHours += inv.totalHours;
         if (inv.currency === "USD") usdCompleted += inv.totalAmount;
         if (inv.currency === "CAD") cadCompleted += inv.totalAmount;
-        if (inv.receivedInrAmount) inrSettled += inv.receivedInrAmount;
+        inrSettled += fx.inr;
       } else {
         pendingCount += 1;
         if (inv.currency === "USD") usdPending += inv.totalAmount;
@@ -197,8 +206,25 @@ export function InvoiceDashboard({
       completedCount,
       pendingCount,
       inrSettled,
+      inrLiveTotal,
     };
-  }, [invoices]);
+  }, [invoices, fxRates]);
+
+  const handleRefreshFxRates = async () => {
+    setRefreshingFx(true);
+    try {
+      const res = await fetch("/api/fx?refresh=1", { cache: "no-store" });
+      if (res.ok) {
+        const json = (await res.json()) as { fxRates?: FxRatesSnapshot };
+        if (json.fxRates) {
+          setFxRates(json.fxRates);
+          showToast("✓ Live INR exchange rates updated");
+        }
+      }
+    } finally {
+      setRefreshingFx(false);
+    }
+  };
 
   const handleSaveInvoice = async (payload: {
     id?: string;
@@ -294,24 +320,24 @@ export function InvoiceDashboard({
       "Verification",
       "Payoneer Ref",
       "Received Date",
-      "INR Received",
+      "INR Value (Settled/Live FX)",
     ];
     const rows = invoices.map((inv) =>
       [
         inv.invoiceNumber,
-        inv.submittedDate,
-        `"${inv.clientCompany.replaceAll('"', '""')}"`,
-        `"${inv.clientCountry.replaceAll('"', '""')}"`,
-        `"${inv.projectName.replaceAll('"', '""')}"`,
-        `"${inv.projectUrl}"`,
+        csvSafe(inv.submittedDate),
+        csvSafe(inv.clientCompany),
+        csvSafe(inv.clientCountry),
+        csvSafe(inv.projectName),
+        csvSafe(inv.projectUrl),
         inv.totalHours,
         inv.currency,
         inv.totalAmount,
         inv.paymentStatus,
         inv.verificationMethod,
-        `"${inv.payoneerRef}"`,
-        inv.paymentReceivedDate || "",
-        inv.receivedInrAmount ?? "",
+        csvSafe(inv.payoneerRef),
+        csvSafe(inv.paymentReceivedDate || ""),
+        resolveInvoiceInr(inv, fxRates).inr,
       ].join(",")
     );
     const csv = [headers.join(","), ...rows].join("\n");
@@ -449,6 +475,7 @@ export function InvoiceDashboard({
           <CompaniesPanel
             companies={companies}
             invoices={invoices}
+            fxRates={fxRates}
             onRefreshCompanies={(next, msg) => {
               setCompanies(next);
               showToast(msg);
@@ -463,7 +490,10 @@ export function InvoiceDashboard({
             profile={profile}
             companies={companies}
             invoices={invoices}
+            fxRates={fxRates}
             todayYmd={todayYmd}
+            onRefreshFx={() => void handleRefreshFxRates()}
+            refreshingFx={refreshingFx}
           />
         ) : activeTab === "security" ? (
           <SecurityAndSettingsPanel
@@ -545,16 +575,49 @@ export function InvoiceDashboard({
 
               <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-3.5 sm:p-4">
                 <p className="text-[10px] font-semibold uppercase tracking-wider text-emerald-800 sm:text-[11px]">
-                  INR Bank Payouts
+                  INR Total (Settled + Live FX)
                 </p>
                 <p className="mt-1 font-mono text-lg font-bold text-emerald-950 sm:text-2xl">
-                  ₹{summary.inrSettled.toLocaleString("en-IN")}
+                  ₹{summary.inrLiveTotal.toLocaleString("en-IN")}
                 </p>
                 <p className="mt-0.5 text-[11px] text-emerald-800">
-                  {summary.pendingCount} awaiting verification
+                  Paid: ₹{summary.inrSettled.toLocaleString("en-IN")} •{" "}
+                  {summary.pendingCount} pend
                 </p>
               </div>
             </section>
+
+            {/* Live Currency Exchange Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-2 text-[11px] text-slate-600">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="font-bold text-slate-800">
+                  Live FX → INR ({fxRates.source === "live" ? "Live" : "Offline Est"}):
+                </span>
+                <span className="font-mono">
+                  1 USD = <strong>₹{fxRates.toInr.USD.toFixed(2)}</strong>
+                </span>
+                <span className="font-mono">
+                  1 CAD = <strong>₹{fxRates.toInr.CAD.toFixed(2)}</strong>
+                </span>
+                <span className="font-mono">
+                  1 GBP = <strong>₹{fxRates.toInr.GBP.toFixed(2)}</strong>
+                </span>
+                <span className="font-mono">
+                  1 EUR = <strong>₹{fxRates.toInr.EUR.toFixed(2)}</strong>
+                </span>
+              </div>
+              <button
+                type="button"
+                disabled={refreshingFx}
+                onClick={() => void handleRefreshFxRates()}
+                className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2.5 py-1 font-semibold text-slate-700 hover:bg-slate-100 disabled:opacity-60"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${refreshingFx ? "animate-spin" : ""}`}
+                />
+                <span>{refreshingFx ? "Updating..." : "Refresh Rates"}</span>
+              </button>
+            </div>
 
             {/* Main Workspace Split */}
             <div className="grid gap-6 lg:grid-cols-12">
@@ -680,6 +743,16 @@ export function InvoiceDashboard({
                                   <p className="font-mono text-sm font-bold text-slate-900">
                                     {formatPdfTotal(inv.totalAmount, inv.currency)}
                                   </p>
+                                  {inv.currency !== "INR" ? (
+                                    <p className="font-mono text-[10px] text-emerald-700">
+                                      {(() => {
+                                        const fx = resolveInvoiceInr(inv, fxRates);
+                                        return fx.isActualSettled
+                                          ? `₹${fx.inr.toLocaleString("en-IN")}`
+                                          : `≈ ₹${fx.inr.toLocaleString("en-IN")}`;
+                                      })()}
+                                    </p>
+                                  ) : null}
                                   <span
                                     className={`mt-1 inline-block rounded border px-2 py-0.5 text-[10px] font-semibold ${meta.badgeClass}`}
                                   >
@@ -791,6 +864,16 @@ export function InvoiceDashboard({
                                   </td>
                                   <td className="px-4 py-3 text-right font-mono font-bold text-slate-900">
                                     {formatPdfTotal(inv.totalAmount, inv.currency)}
+                                    {inv.currency !== "INR" ? (
+                                      <p className="text-[10px] font-medium text-emerald-700">
+                                        {(() => {
+                                          const fx = resolveInvoiceInr(inv, fxRates);
+                                          return fx.isActualSettled
+                                            ? `₹${fx.inr.toLocaleString("en-IN")}`
+                                            : `≈ ₹${fx.inr.toLocaleString("en-IN")}`;
+                                        })()}
+                                      </p>
+                                    ) : null}
                                   </td>
                                   <td className="px-4 py-3">
                                     <span
@@ -798,11 +881,6 @@ export function InvoiceDashboard({
                                     >
                                       {meta.label}
                                     </span>
-                                    {inv.receivedInrAmount ? (
-                                      <p className="mt-0.5 font-mono text-[10px] text-emerald-700">
-                                        ₹{inv.receivedInrAmount.toLocaleString("en-IN")}
-                                      </p>
-                                    ) : null}
                                   </td>
                                   <td
                                     className="px-4 py-3"
@@ -878,6 +956,7 @@ export function InvoiceDashboard({
                     <InvoicePreviewCard
                       invoice={activeInvoice}
                       issuer={profile}
+                      fxRates={fxRates}
                       onEdit={(inv) => setEditingModalInvoice(inv)}
                       onMarkPayoneer={(inv) => setPayoneerTarget(inv)}
                     />
@@ -944,6 +1023,7 @@ export function InvoiceDashboard({
           preselectedCompany={preselectedCompany}
           suggestedInvoiceNumber={suggestedInvoiceNumber}
           defaultDateYmd={todayYmd}
+          fxRates={fxRates}
           onClose={() => {
             setCreateModalOpen(false);
             setEditingModalInvoice(null);
@@ -958,6 +1038,7 @@ export function InvoiceDashboard({
         <PayoneerProofModal
           invoice={payoneerTarget}
           todayYmd={todayYmd}
+          fxRates={fxRates}
           onClose={() => setPayoneerTarget(null)}
           onCompleted={(nextInvoices, msg) => {
             setInvoices(nextInvoices);

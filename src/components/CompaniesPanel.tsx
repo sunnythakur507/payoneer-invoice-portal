@@ -4,15 +4,18 @@ import React, { useMemo, useState } from "react";
 import { Building2, Pencil, Plus, Save, Trash2, X } from "lucide-react";
 import { SelectDropdown } from "@/components/SelectDropdown";
 import { CURRENCY_META, formatPdfTotal } from "@/lib/currency";
+import { resolveInvoiceInr } from "@/lib/fxRates";
 import {
   ClientCompany,
   CurrencyCode,
+  FxRatesSnapshot,
   InvoiceRecord,
 } from "@/types/invoice";
 
 interface CompaniesPanelProps {
   companies: ClientCompany[];
   invoices: InvoiceRecord[];
+  fxRates?: FxRatesSnapshot | null;
   onRefreshCompanies: (companies: ClientCompany[], msg: string) => void;
   onCreateInvoiceForCompany: (company: ClientCompany) => void;
 }
@@ -20,6 +23,7 @@ interface CompaniesPanelProps {
 export function CompaniesPanel({
   companies,
   invoices,
+  fxRates,
   onRefreshCompanies,
   onCreateInvoiceForCompany,
 }: CompaniesPanelProps) {
@@ -44,7 +48,8 @@ export function CompaniesPanel({
       hours: number;
       completedByCurrency: Record<string, number>;
       pendingByCurrency: Record<string, number>;
-      inrTotal: number;
+      inrSettled: number;
+      inrLiveTotal: number;
     }
 
     const map = new Map<
@@ -54,7 +59,8 @@ export function CompaniesPanel({
         hours: number;
         completedByCurrency: Record<string, number>;
         pendingByCurrency: Record<string, number>;
-        inrTotal: number;
+        inrSettled: number;
+        inrLiveTotal: number;
         yearly: YearStats[];
       }
     >();
@@ -74,7 +80,8 @@ export function CompaniesPanel({
         hours: 0,
         completedByCurrency: {},
         pendingByCurrency: {},
-        inrTotal: 0,
+        inrSettled: 0,
+        inrLiveTotal: 0,
         yearly: [],
       };
 
@@ -89,23 +96,25 @@ export function CompaniesPanel({
         hours: 0,
         completedByCurrency: {},
         pendingByCurrency: {},
-        inrTotal: 0,
+        inrSettled: 0,
+        inrLiveTotal: 0,
       };
 
+      const fx = resolveInvoiceInr(inv, fxRates);
       bucket.count += 1;
       bucket.hours += inv.totalHours;
+      bucket.inrLiveTotal += fx.inr;
       yBucket.count += 1;
       yBucket.hours += inv.totalHours;
+      yBucket.inrLiveTotal += fx.inr;
 
       if (inv.paymentStatus === "completed") {
         bucket.completedByCurrency[inv.currency] =
           (bucket.completedByCurrency[inv.currency] || 0) + inv.totalAmount;
         yBucket.completedByCurrency[inv.currency] =
           (yBucket.completedByCurrency[inv.currency] || 0) + inv.totalAmount;
-        if (inv.receivedInrAmount) {
-          bucket.inrTotal += inv.receivedInrAmount;
-          yBucket.inrTotal += inv.receivedInrAmount;
-        }
+        bucket.inrSettled += fx.inr;
+        yBucket.inrSettled += fx.inr;
       } else {
         bucket.pendingByCurrency[inv.currency] =
           (bucket.pendingByCurrency[inv.currency] || 0) + inv.totalAmount;
@@ -128,7 +137,7 @@ export function CompaniesPanel({
     }
 
     return map;
-  }, [invoices, companies]);
+  }, [invoices, companies, fxRates]);
 
   const openCreate = () => {
     setEditing(null);
@@ -305,19 +314,30 @@ export function CompaniesPanel({
                     <div className="grid grid-cols-2 gap-2">
                       <div>
                         <span className="text-[11px] text-slate-500">
-                          Lifetime INR
+                          Lifetime INR (Live FX)
                         </span>
                         <p className="font-mono text-sm font-bold text-emerald-700">
-                          ₹{(st?.inrTotal || 0).toLocaleString("en-IN")}
+                          ₹{(st?.inrLiveTotal || 0).toLocaleString("en-IN")}
                         </p>
+                        {st && st.inrLiveTotal !== st.inrSettled ? (
+                          <p className="font-mono text-[10px] text-slate-500">
+                            Settled: ₹{st.inrSettled.toLocaleString("en-IN")}
+                          </p>
+                        ) : null}
                       </div>
                       <div>
                         <span className="text-[11px] text-slate-500">
                           Paid / Pending
                         </span>
-                        <p className="font-mono font-bold text-emerald-800">
-                          {completedStr || "₹0 / $0"}
-                        </p>
+                        {completedStr ? (
+                          <p className="font-mono font-bold text-emerald-800">
+                            {completedStr}
+                          </p>
+                        ) : (
+                          <p className="font-mono text-slate-500">
+                            Paid: None yet
+                          </p>
+                        )}
                         {pendingStr ? (
                           <p className="font-mono text-[11px] font-semibold text-amber-700">
                             +{pendingStr} pend
@@ -366,7 +386,9 @@ export function CompaniesPanel({
                                     </span>
                                   ) : null}
                                   <span className="ml-2 text-emerald-700">
-                                    ₹{yr.inrTotal.toLocaleString("en-IN")}
+                                    {yr.inrSettled === yr.inrLiveTotal
+                                      ? `₹${yr.inrLiveTotal.toLocaleString("en-IN")}`
+                                      : `≈ ₹${yr.inrLiveTotal.toLocaleString("en-IN")}`}
                                   </span>
                                 </div>
                               </div>

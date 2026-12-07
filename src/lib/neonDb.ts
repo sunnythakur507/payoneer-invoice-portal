@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { neon, NeonQueryFunction } from "@neondatabase/serverless";
 import { getAdminSession, hashPassword } from "@/lib/auth";
+import { getLiveFxRates } from "@/lib/fxRates";
 import {
   AdminUserPublic,
   BootstrapPayload,
@@ -576,20 +577,12 @@ function mapPasskeyPublic(r: Record<string, unknown>): PasskeyDevicePublic {
   };
 }
 
-export function maskWebhookSecret(secret: string): string {
-  const s = secret.trim();
-  if (!s) return "";
-  if (s.length <= 8) return "whsec_••••••••";
-  return `whsec_••••••••${s.slice(-6)}`;
-}
-
 function mapWorkspaceRow(r: Record<string, unknown>): WorkspaceSummary {
   return {
     id: String(r.id),
     slug: String(r.slug),
     displayName: String(r.display_name),
     isDemo: Boolean(r.is_demo),
-    webhookSecretPreview: maskWebhookSecret(String(r.webhook_secret || "")),
     createdAt: new Date(String(r.created_at)).toISOString(),
   };
 }
@@ -719,32 +712,36 @@ export async function loadBootstrapForUser(
   const sql = getNeonSql();
 
   const workspaceId = requestedWorkspaceId || user.workspaceId;
-  const [wsRows, pkRows, profRows, compRows, invRows] = await sql.transaction([
-    user.isSuperAdmin
-      ? sql`SELECT * FROM workspaces ORDER BY is_demo ASC, created_at ASC;`
-      : sql`SELECT * FROM workspaces WHERE id = ${user.workspaceId} LIMIT 1;`,
-    sql`
-      SELECT id, device_name, device_type, backed_up, created_at, last_used_at
-      FROM admin_passkeys
-      WHERE user_id = ${user.id}
-      ORDER BY created_at DESC;
-    `,
-    sql`
-      SELECT * FROM issuer_profile
-      ORDER BY (workspace_id = ${workspaceId}) DESC
-      LIMIT 1;
-    `,
-    sql`
-      SELECT * FROM companies
-      WHERE workspace_id = ${workspaceId}
-      ORDER BY name ASC;
-    `,
-    sql`
-      SELECT * FROM invoices
-      WHERE workspace_id = ${workspaceId}
-      ORDER BY invoice_number DESC, created_at DESC;
-    `,
-  ]);
+  const [[wsRows, pkRows, profRows, compRows, invRows], fxRates] =
+    await Promise.all([
+      sql.transaction([
+        user.isSuperAdmin
+          ? sql`SELECT * FROM workspaces ORDER BY is_demo ASC, created_at ASC;`
+          : sql`SELECT * FROM workspaces WHERE id = ${user.workspaceId} LIMIT 1;`,
+        sql`
+          SELECT id, device_name, device_type, backed_up, created_at, last_used_at
+          FROM admin_passkeys
+          WHERE user_id = ${user.id}
+          ORDER BY created_at DESC;
+        `,
+        sql`
+          SELECT * FROM issuer_profile
+          ORDER BY (workspace_id = ${workspaceId}) DESC
+          LIMIT 1;
+        `,
+        sql`
+          SELECT * FROM companies
+          WHERE workspace_id = ${workspaceId}
+          ORDER BY name ASC;
+        `,
+        sql`
+          SELECT * FROM invoices
+          WHERE workspace_id = ${workspaceId}
+          ORDER BY invoice_number DESC, created_at DESC;
+        `,
+      ]),
+      getLiveFxRates(),
+    ]);
 
   if (profRows.length === 0) {
     throw new Error("Issuer profile not found.");
@@ -773,6 +770,7 @@ export async function loadBootstrapForUser(
     passkeys: pkRows.map((row) =>
       mapPasskeyPublic(row as Record<string, unknown>)
     ),
+    fxRates,
   };
 }
 
@@ -830,22 +828,25 @@ export async function loadBootstrapForSession(): Promise<BootstrapPayload | null
     throw new Error("Workspace not found.");
   }
 
-  const [profRows, compRows, invRows] = await sql.transaction([
-    sql`
-      SELECT * FROM issuer_profile
-      ORDER BY (workspace_id = ${activeWorkspace.id}) DESC
-      LIMIT 1;
-    `,
-    sql`
-      SELECT * FROM companies
-      WHERE workspace_id = ${activeWorkspace.id}
-      ORDER BY name ASC;
-    `,
-    sql`
-      SELECT * FROM invoices
-      WHERE workspace_id = ${activeWorkspace.id}
-      ORDER BY invoice_number DESC, created_at DESC;
-    `,
+  const [[profRows, compRows, invRows], fxRates] = await Promise.all([
+    sql.transaction([
+      sql`
+        SELECT * FROM issuer_profile
+        ORDER BY (workspace_id = ${activeWorkspace.id}) DESC
+        LIMIT 1;
+      `,
+      sql`
+        SELECT * FROM companies
+        WHERE workspace_id = ${activeWorkspace.id}
+        ORDER BY name ASC;
+      `,
+      sql`
+        SELECT * FROM invoices
+        WHERE workspace_id = ${activeWorkspace.id}
+        ORDER BY invoice_number DESC, created_at DESC;
+      `,
+    ]),
+    getLiveFxRates(),
   ]);
 
   if (profRows.length === 0) {
@@ -869,6 +870,7 @@ export async function loadBootstrapForSession(): Promise<BootstrapPayload | null
     passkeys: pkRows.map((row) =>
       mapPasskeyPublic(row as Record<string, unknown>)
     ),
+    fxRates,
   };
 }
 

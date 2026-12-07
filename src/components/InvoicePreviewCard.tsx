@@ -13,12 +13,14 @@ import {
   formatPdfTotal,
   PAYMENT_STATUS_META,
 } from "@/lib/currency";
+import { resolveInvoiceInr } from "@/lib/fxRates";
 import { downloadInvoicePdf, previewInvoicePdf } from "@/lib/invoicePdf";
-import { InvoiceRecord, IssuerProfile } from "@/types/invoice";
+import { FxRatesSnapshot, InvoiceRecord, IssuerProfile } from "@/types/invoice";
 
 interface InvoicePreviewCardProps {
   invoice: InvoiceRecord;
   issuer: IssuerProfile;
+  fxRates?: FxRatesSnapshot | null;
   onEdit: (invoice: InvoiceRecord) => void;
   onMarkPayoneer: (invoice: InvoiceRecord) => void;
 }
@@ -26,11 +28,13 @@ interface InvoicePreviewCardProps {
 export function InvoicePreviewCard({
   invoice,
   issuer,
+  fxRates,
   onEdit,
   onMarkPayoneer,
 }: InvoicePreviewCardProps) {
   const [includePaidStamp, setIncludePaidStamp] = useState(false);
   const statusMeta = PAYMENT_STATUS_META[invoice.paymentStatus];
+  const inrInfo = resolveInvoiceInr(invoice, fxRates);
 
   const cleanUrl = (invoice.projectUrl || "").trim();
   const safeHref = cleanUrl
@@ -57,14 +61,20 @@ export function InvoicePreviewCard({
             </div>
             <p className="mt-0.5 text-xs text-slate-500">
               {invoice.clientCompany} • {invoice.currency}
+              {invoice.currency !== "INR" ? (
+                <span className="ml-1.5 font-mono font-semibold text-emerald-700">
+                  •{" "}
+                  {inrInfo.isActualSettled
+                    ? `Settled ₹${inrInfo.inr.toLocaleString("en-IN")}`
+                    : `≈ ₹${inrInfo.inr.toLocaleString("en-IN")} (live FX)`}
+                </span>
+              ) : null}
               {invoice.payoneerRef ? ` • Payoneer Ref: ${invoice.payoneerRef}` : ""}
               {invoice.verificationMethod && invoice.verificationMethod !== "unverified"
                 ? ` • ${
                     invoice.verificationMethod === "ocr_auto"
                       ? "Verified via Screenshot OCR"
-                      : invoice.verificationMethod === "webhook_payoneer"
-                        ? "Verified via Payoneer Webhook"
-                        : "Verified Manually"
+                      : "Verified Manually"
                   }`
                 : ""}
             </p>

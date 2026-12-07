@@ -11,9 +11,11 @@ import {
   toInputDate,
   toSlashDate,
 } from "@/lib/currency";
+import { convertToInr, getRateToInr } from "@/lib/fxRates";
 import {
   ClientCompany,
   CurrencyCode,
+  FxRatesSnapshot,
   InvoiceLineItem,
   InvoiceRecord,
   IssuerProfile,
@@ -27,6 +29,7 @@ interface InvoiceModalProps {
   preselectedCompany?: ClientCompany | null;
   suggestedInvoiceNumber: number;
   defaultDateYmd: string;
+  fxRates?: FxRatesSnapshot | null;
   onClose: () => void;
   onSave: (payload: {
     id?: string;
@@ -58,6 +61,7 @@ export function InvoiceModal({
   preselectedCompany,
   suggestedInvoiceNumber,
   defaultDateYmd,
+  fxRates,
   onClose,
   onSave,
 }: InvoiceModalProps) {
@@ -509,9 +513,23 @@ export function InvoiceModal({
               <span className="text-slate-600">
                 Total Spent Hours: <span className="font-mono text-slate-900">{totals.totalHours} hrs</span>
               </span>
-              <span className="text-sm text-[#1F2A8A]">
-                Total Due: <span className="font-mono">{formatPdfTotal(totals.totalAmount, currency)}</span>
-              </span>
+              <div className="text-right">
+                <span className="text-sm text-[#1F2A8A]">
+                  Total Due:{" "}
+                  <span className="font-mono">
+                    {formatPdfTotal(totals.totalAmount, currency)}
+                  </span>
+                </span>
+                {currency !== "INR" ? (
+                  <p className="text-[11px] font-semibold text-emerald-700">
+                    Live FX: ≈ ₹
+                    {convertToInr(totals.totalAmount, currency, fxRates).toLocaleString(
+                      "en-IN"
+                    )}{" "}
+                    (1 {currency} = ₹{getRateToInr(currency, fxRates).toFixed(2)})
+                  </p>
+                ) : null}
+              </div>
             </div>
           </div>
 
@@ -528,7 +546,19 @@ export function InvoiceModal({
                 <SelectDropdown
                   ariaLabel="Payment Status"
                   value={paymentStatus}
-                  onChange={(val) => setPaymentStatus(val as PaymentStatus)}
+                  onChange={(val) => {
+                    const nextStatus = val as PaymentStatus;
+                    setPaymentStatus(nextStatus);
+                    if (
+                      nextStatus === "completed" &&
+                      !receivedInrAmount.trim() &&
+                      totals.totalAmount > 0
+                    ) {
+                      setReceivedInrAmount(
+                        String(convertToInr(totals.totalAmount, currency, fxRates))
+                      );
+                    }
+                  }}
                   className="mt-1 w-full"
                   buttonClassName="border-slate-300"
                   options={[
@@ -581,16 +611,36 @@ export function InvoiceModal({
                   />
                 </div>
                 <div>
-                  <label className="block text-[11px] font-semibold text-slate-600">
-                    Settled Amount in INR (₹ — Optional)
-                  </label>
+                  <div className="flex items-center justify-between gap-1">
+                    <label className="block text-[11px] font-semibold text-slate-600">
+                      Settled Amount in INR (₹)
+                    </label>
+                    {currency !== "INR" ? (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setReceivedInrAmount(
+                            String(
+                              convertToInr(totals.totalAmount, currency, fxRates)
+                            )
+                          )
+                        }
+                        className="text-[10px] font-semibold text-[#1F2A8A] underline"
+                      >
+                        Fill ≈ ₹
+                        {convertToInr(totals.totalAmount, currency, fxRates).toLocaleString(
+                          "en-IN"
+                        )}
+                      </button>
+                    ) : null}
+                  </div>
                   <input
                     type="number"
                     step="0.01"
                     min={0}
                     value={receivedInrAmount}
                     onChange={(e) => setReceivedInrAmount(e.target.value)}
-                    placeholder="e.g. 64500"
+                    placeholder={`Auto ≈ ${convertToInr(totals.totalAmount, currency, fxRates)}`}
                     className="mt-1 min-h-[40px] w-full rounded-lg border border-slate-300 px-2.5 py-2 font-mono text-xs"
                   />
                 </div>

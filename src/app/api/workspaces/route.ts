@@ -6,16 +6,13 @@ import {
   rejectCrossSite,
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE,
-  verifyPassword,
 } from "@/lib/auth";
 import {
-  findAdminById,
   getIssuerProfile,
   getNeonSql,
   listCompanies,
   listInvoices,
   listWorkspacesForUser,
-  maskWebhookSecret,
   requireAuthenticatedContext,
 } from "@/lib/neonDb";
 import { CurrencyCode, InvoiceLineItem } from "@/types/invoice";
@@ -313,67 +310,6 @@ export async function PUT(request: Request) {
     secure: process.env.NODE_ENV === "production",
   });
   return res;
-}
-
-export async function PATCH(request: Request) {
-  const blocked = rejectCrossSite(request);
-  if (blocked) return blocked;
-
-  const ctx = await requireAuthenticatedContext();
-  if (!ctx) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  try {
-    const body = (await request.json()) as {
-      action?: "reveal_secret" | "rotate_secret";
-      currentPassword?: string;
-    };
-
-    const userRow = await findAdminById(ctx.user.id);
-    if (
-      !userRow ||
-      !body.currentPassword ||
-      !verifyPassword(
-        body.currentPassword,
-        userRow.password_salt,
-        userRow.password_hash
-      )
-    ) {
-      return NextResponse.json(
-        { error: "Current password is required to access or rotate webhook secret." },
-        { status: 401 }
-      );
-    }
-
-    const sql = getNeonSql();
-    if (body.action === "rotate_secret") {
-      const nextSecret = crypto.randomBytes(24).toString("hex");
-      await sql`
-        UPDATE workspaces
-        SET webhook_secret = ${nextSecret}
-        WHERE id = ${ctx.activeWorkspaceId};
-      `;
-      return NextResponse.json({
-        webhookSecret: nextSecret,
-        webhookSecretPreview: maskWebhookSecret(nextSecret),
-      });
-    }
-
-    const rows = await sql`
-      SELECT webhook_secret FROM workspaces WHERE id = ${ctx.activeWorkspaceId} LIMIT 1;
-    `;
-    const secret = String(rows[0]?.webhook_secret || "");
-    return NextResponse.json({
-      webhookSecret: secret,
-      webhookSecretPreview: maskWebhookSecret(secret),
-    });
-  } catch (err) {
-    return NextResponse.json(
-      { error: err instanceof Error ? err.message : "Failed to access webhook secret." },
-      { status: 500 }
-    );
-  }
 }
 
 export async function DELETE(request: Request) {

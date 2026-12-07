@@ -91,8 +91,13 @@ export interface WorkspaceSummary {
   slug: string;
   displayName: string;
   isDemo: boolean;
-  webhookSecretPreview: string;
   createdAt: string;
+}
+
+export interface FxRatesSnapshot {
+  toInr: Record<CurrencyCode, number>;
+  source: "live" | "fallback";
+  updatedAt: string;
 }
 
 export interface PasskeyDevicePublic {
@@ -125,4 +130,5 @@ export interface BootstrapPayload {
   companies: ClientCompany[];
   invoices: InvoiceRecord[];
   passkeys: PasskeyDevicePublic[];
+  fxRates: FxRatesSnapshot;
 }
