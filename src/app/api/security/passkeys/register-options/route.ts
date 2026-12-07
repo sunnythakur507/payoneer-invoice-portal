@@ -43,7 +43,7 @@ export async function POST(request: Request) {
     }
 
     const { rpID, rpName } = resolveWebAuthnRp(request);
-    const existingKeys = await listUserPasskeySecrets(ctx.user.id);
+    const existingKeys = await listUserPasskeySecrets(ctx.user.id, rpID);
 
     const options = await generateRegistrationOptions({
       rpName,
@@ -59,8 +59,8 @@ export async function POST(request: Request) {
           : undefined,
       })),
       authenticatorSelection: {
-        residentKey: "required",
-        requireResidentKey: true,
+        residentKey: "preferred",
+        requireResidentKey: false,
         userVerification: "required",
       },
     });

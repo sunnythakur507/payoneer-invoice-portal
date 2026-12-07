@@ -1,16 +1,19 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useState, useSyncExternalStore } from "react";
 import { startRegistration } from "@simplewebauthn/browser";
 import type { PublicKeyCredentialCreationOptionsJSON } from "@simplewebauthn/browser";
 import { QRCodeSVG } from "qrcode.react";
 import {
+  AlertTriangle,
   Building,
   CheckCircle2,
+  Globe,
   KeyRound,
   Layers,
   Loader2,
   PlusCircle,
+  RefreshCw,
   Save,
   ScanFace,
   ShieldAlert,
@@ -28,6 +31,8 @@ import {
   PasskeyDevicePublic,
   WorkspaceSummary,
 } from "@/types/invoice";
+
+const emptySubscribe = () => () => {};
 
 interface SecurityAndSettingsPanelProps {
   user: AdminUserPublic;
@@ -85,9 +90,23 @@ export function SecurityAndSettingsPanel({
   const [setupSecret, setSetupSecret] = useState<string | null>(null);
   const [totpVerifyCode, setTotpVerifyCode] = useState("");
   const [backupCodes, setBackupCodes] = useState<string[] | null>(null);
+  const [regenPwd, setRegenPwd] = useState("");
   const [disablePwd, setDisablePwd] = useState("");
   const [disableCode, setDisableCode] = useState("");
+  const [lostAuthenticator, setLostAuthenticator] = useState(false);
   const [busy2fa, setBusy2fa] = useState(false);
+
+  // Client hostname & secure context info for cross-device passkey awareness
+  const currentHost = useSyncExternalStore(
+    emptySubscribe,
+    () => window.location.hostname,
+    () => ""
+  );
+  const isSecureOrigin = useSyncExternalStore(
+    emptySubscribe,
+    () => window.isSecureContext,
+    () => true
+  );
 
   // One-Click Demo & Workspace Provisioner
   const [demoCompanyName, setDemoCompanyName] = useState("");
@@ -220,6 +239,35 @@ export function SecurityAndSettingsPanel({
     }
   };
 
+  const handleRegenerateBackupCodes = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy2fa(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/security/2fa", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ currentPassword: regenPwd }),
+      });
+      const json = (await res.json()) as {
+        backupCodes?: string[];
+        error?: string;
+      };
+      if (!res.ok || !json.backupCodes) {
+        setError(json.error || "Could not generate backup codes.");
+        return;
+      }
+      setRegenPwd("");
+      setBackupCodes(json.backupCodes);
+      on2faChanged(
+        true,
+        "✓ Generated 8 fresh backup recovery codes (save them for mobile login)"
+      );
+    } finally {
+      setBusy2fa(false);
+    }
+  };
+
   const handleDisable2fa = async (e: React.FormEvent) => {
     e.preventDefault();
     setBusy2fa(true);
@@ -228,7 +276,11 @@ export function SecurityAndSettingsPanel({
       const res = await fetch("/api/security/2fa", {
         method: "DELETE",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ currentPassword: disablePwd, code: disableCode }),
+        body: JSON.stringify({
+          currentPassword: disablePwd,
+          code: lostAuthenticator ? "" : disableCode,
+          lostAuthenticator,
+        }),
       });
       const json = (await res.json()) as { enabled?: boolean; error?: string };
       if (!res.ok) {
@@ -237,8 +289,12 @@ export function SecurityAndSettingsPanel({
       }
       setDisablePwd("");
       setDisableCode("");
+      setLostAuthenticator(false);
       setBackupCodes(null);
-      on2faChanged(false, "2FA disabled for your account");
+      on2faChanged(
+        false,
+        "2FA disabled for your account — you can sign in with Password on mobile or re-setup 2FA anytime"
+      );
     } finally {
       setBusy2fa(false);
     }
@@ -317,6 +373,15 @@ export function SecurityAndSettingsPanel({
   };
 
   const handleRegisterPasskey = async () => {
+    if (
+      typeof window !== "undefined" &&
+      (!window.isSecureContext || !window.PublicKeyCredential)
+    ) {
+      setError(
+        `Face ID / Touch ID registration requires HTTPS (like your Vercel URL) or localhost on Mac — mobile browsers block it over plain HTTP (${window.location.host}).`
+      );
+      return;
+    }
     if (!enrollPassword) {
       setError(
         "Enter your current login password first before registering Face ID / Touch ID."
@@ -511,6 +576,32 @@ export function SecurityAndSettingsPanel({
           </span>
         </div>
 
+        {!isSecureOrigin ? (
+          <div className="flex items-start gap-2.5 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs leading-relaxed text-amber-950">
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+            <span>
+              <strong>HTTPS Required for Mobile Face ID:</strong> You opened this
+              portal on plain HTTP (<code>{currentHost}</code>). Apple Safari
+              and Chrome block Face ID / WebAuthn on LAN HTTP IPs. Open your{" "}
+              <strong>Vercel HTTPS URL</strong> on your iPhone, sign in with
+              Password, then click <strong>Register Face ID / Touch ID</strong>{" "}
+              to bind your iPhone Face ID cleanly.
+            </span>
+          </div>
+        ) : currentHost && !passkeys.some((pk) => pk.rpId === currentHost) ? (
+          <div className="flex items-start gap-2.5 rounded-lg border border-indigo-200 bg-indigo-50/70 p-3 text-xs leading-relaxed text-indigo-950">
+            <Globe className="mt-0.5 h-4 w-4 shrink-0 text-[#1F2A8A]" />
+            <span>
+              <strong>No passkey enrolled for this domain (<code>{currentHost}</code>):</strong>{" "}
+              Passkeys are cryptographically bound per website domain (for
+              example, <code>localhost</code> on Mac is separate from your{" "}
+              <code>vercel.app</code> HTTPS domain). Enroll once on this browser
+              above to enable 1-tap Face ID / Touch ID on{" "}
+              <code>{currentHost}</code>.
+            </span>
+          </div>
+        ) : null}
+
         <div className="grid gap-2.5 sm:grid-cols-3 sm:items-center">
           <input
             value={newDeviceName}
@@ -622,13 +713,17 @@ export function SecurityAndSettingsPanel({
                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs"
               >
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <p className="font-semibold text-slate-900">
                       {pk.deviceName}
                     </p>
                     <span className="inline-flex items-center gap-1 rounded bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-800">
                       <CheckCircle2 className="h-3 w-3" />
                       Verified &amp; Active
+                    </span>
+                    <span className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-1.5 py-0.5 font-mono text-[10px] font-medium text-slate-600">
+                      <Globe className="h-2.5 w-2.5" />
+                      {pk.rpId || "localhost"}
                     </span>
                   </div>
                   <p className="text-[11px] text-slate-500">
@@ -943,7 +1038,7 @@ export function SecurityAndSettingsPanel({
             {backupCodes && backupCodes.length > 0 ? (
               <div className="rounded-lg border border-emerald-200 bg-emerald-50 p-4 text-xs">
                 <p className="font-bold text-emerald-950">
-                  Save Your 8 One-Time Recovery Backup Codes (Keep Safely Offline):
+                  Save Your 8 One-Time Recovery Backup Codes (Use on Mobile Without Authenticator App):
                 </p>
                 <div className="mt-2 grid grid-cols-2 gap-2 sm:grid-cols-4">
                   {backupCodes.map((c) => (
@@ -959,31 +1054,86 @@ export function SecurityAndSettingsPanel({
             ) : null}
 
             <form
-              onSubmit={handleDisable2fa}
-              className="grid gap-3 rounded-lg border border-slate-200 bg-slate-50 p-4 sm:grid-cols-3 text-xs"
+              onSubmit={handleRegenerateBackupCodes}
+              className="flex flex-col gap-3 rounded-lg border border-indigo-200 bg-indigo-50/50 p-4 text-xs sm:flex-row sm:items-center sm:justify-between"
             >
-              <input
-                type="password"
-                required
-                value={disablePwd}
-                onChange={(e) => setDisablePwd(e.target.value)}
-                placeholder="Current Password"
-                className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 py-1.5"
-              />
-              <input
-                required
-                value={disableCode}
-                onChange={(e) => setDisableCode(e.target.value)}
-                placeholder="6-digit Authenticator Code"
-                className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono"
-              />
-              <button
-                type="submit"
-                disabled={busy2fa}
-                className="min-h-[40px] rounded-lg border border-rose-300 bg-rose-50 px-3 py-1.5 font-semibold text-rose-700 hover:bg-rose-100"
-              >
-                Disable 2FA
-              </button>
+              <div>
+                <p className="font-bold text-slate-900">
+                  Need to sign in on iPhone without the Authenticator app?
+                </p>
+                <p className="mt-0.5 text-[11px] text-slate-600">
+                  Generate 8 single-use backup codes below (replaces older
+                  unused backup codes) and enter any code on the mobile 2FA
+                  screen.
+                </p>
+              </div>
+              <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                <input
+                  type="password"
+                  required
+                  value={regenPwd}
+                  onChange={(e) => setRegenPwd(e.target.value)}
+                  placeholder="Current Password"
+                  className="min-h-[38px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 sm:w-44"
+                />
+                <button
+                  type="submit"
+                  disabled={busy2fa}
+                  className="inline-flex min-h-[38px] shrink-0 items-center justify-center gap-1.5 rounded-lg bg-[#1F2A8A] px-3.5 py-1.5 font-semibold text-white hover:bg-[#192272] disabled:opacity-60"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>Generate 8 Backup Codes</span>
+                </button>
+              </div>
+            </form>
+
+            <form
+              onSubmit={handleDisable2fa}
+              className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-4 text-xs"
+            >
+              <div className="grid gap-3 sm:grid-cols-3">
+                <input
+                  type="password"
+                  required
+                  value={disablePwd}
+                  onChange={(e) => setDisablePwd(e.target.value)}
+                  placeholder="Current Password"
+                  className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 py-1.5"
+                />
+                <input
+                  required={!lostAuthenticator}
+                  disabled={lostAuthenticator}
+                  value={disableCode}
+                  onChange={(e) => setDisableCode(e.target.value)}
+                  placeholder={
+                    lostAuthenticator
+                      ? "Skipped (Lost-App Password Reset)"
+                      : "6-digit Code or 8-char Backup Code"
+                  }
+                  className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 py-1.5 font-mono disabled:bg-slate-100 disabled:text-slate-400"
+                />
+                <button
+                  type="submit"
+                  disabled={busy2fa}
+                  className="min-h-[40px] rounded-lg border border-rose-300 bg-rose-50 px-3 py-1.5 font-semibold text-rose-700 hover:bg-rose-100 disabled:opacity-60"
+                >
+                  {lostAuthenticator ? "Reset & Disable 2FA" : "Disable 2FA"}
+                </button>
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2 text-[11px] font-medium text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={lostAuthenticator}
+                  onChange={(e) => setLostAuthenticator(e.target.checked)}
+                  className="h-3.5 w-3.5 accent-[#1F2A8A]"
+                />
+                <span>
+                  Lost Authenticator app / don&apos;t have the app? Disable 2FA
+                  using Current Password only (logs out other sessions so you
+                  can sign in on iPhone or re-setup 2FA cleanly)
+                </span>
+              </label>
             </form>
           </div>
         )}

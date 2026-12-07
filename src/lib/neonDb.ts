@@ -32,7 +32,7 @@ export function hasDatabaseUrl(): boolean {
   );
 }
 
-const SCHEMA_META_KEY = "schema_v6_security_ready";
+const SCHEMA_META_KEY = "schema_v7_rpid_ready";
 
 const neonGlobal = globalThis as unknown as {
   __payoneerNeonSql?: NeonQueryFunction<false, false>;
@@ -145,6 +145,7 @@ export async function ensureNeonSchema(): Promise<void> {
       CREATE TABLE IF NOT EXISTS admin_passkeys (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
+        rp_id TEXT NOT NULL DEFAULT 'localhost',
         device_name TEXT NOT NULL,
         public_key_b64 TEXT NOT NULL,
         counter INTEGER NOT NULL DEFAULT 0,
@@ -155,6 +156,7 @@ export async function ensureNeonSchema(): Promise<void> {
         last_used_at TIMESTAMPTZ
       );
     `;
+    await sql`ALTER TABLE admin_passkeys ADD COLUMN IF NOT EXISTS rp_id TEXT NOT NULL DEFAULT 'localhost';`;
 
     await sql`
       CREATE TABLE IF NOT EXISTS webauthn_challenges (
@@ -539,6 +541,7 @@ export async function requireAuthenticatedContext(): Promise<{
 export interface DbPasskeyRow {
   id: string;
   user_id: string;
+  rp_id: string;
   device_name: string;
   public_key_b64: string;
   counter: number;
@@ -568,6 +571,7 @@ function mapPasskeyPublic(r: Record<string, unknown>): PasskeyDevicePublic {
   return {
     id: String(r.id),
     deviceName: String(r.device_name),
+    rpId: String(r.rp_id || "localhost"),
     deviceType: String(r.device_type || "multiDevice"),
     backedUp: Boolean(r.backed_up),
     createdAt: new Date(String(r.created_at)).toISOString(),
@@ -628,7 +632,7 @@ export async function listUserPasskeys(
   await ensureNeonSchema();
   const sql = getNeonSql();
   const rows = await sql`
-    SELECT id, device_name, device_type, backed_up, created_at, last_used_at
+    SELECT id, device_name, rp_id, device_type, backed_up, created_at, last_used_at
     FROM admin_passkeys
     WHERE user_id = ${userId}
     ORDER BY created_at DESC;
@@ -637,13 +641,14 @@ export async function listUserPasskeys(
 }
 
 export async function listUserPasskeySecrets(
-  userId: string
+  userId: string,
+  rpId?: string
 ): Promise<DbPasskeyRow[]> {
   await ensureNeonSchema();
   const sql = getNeonSql();
-  const rows = await sql`
-    SELECT * FROM admin_passkeys WHERE user_id = ${userId};
-  `;
+  const rows = rpId
+    ? await sql`SELECT * FROM admin_passkeys WHERE user_id = ${userId} AND rp_id = ${rpId};`
+    : await sql`SELECT * FROM admin_passkeys WHERE user_id = ${userId};`;
   return rows as DbPasskeyRow[];
 }
 
@@ -719,7 +724,7 @@ export async function loadBootstrapForUser(
           ? sql`SELECT * FROM workspaces ORDER BY is_demo ASC, created_at ASC;`
           : sql`SELECT * FROM workspaces WHERE id = ${user.workspaceId} LIMIT 1;`,
         sql`
-          SELECT id, device_name, device_type, backed_up, created_at, last_used_at
+          SELECT id, device_name, rp_id, device_type, backed_up, created_at, last_used_at
           FROM admin_passkeys
           WHERE user_id = ${user.id}
           ORDER BY created_at DESC;
@@ -797,7 +802,7 @@ export async function loadBootstrapForSession(): Promise<BootstrapPayload | null
     `,
     sql`SELECT * FROM workspaces ORDER BY is_demo ASC, created_at ASC;`,
     sql`
-      SELECT id, device_name, device_type, backed_up, created_at, last_used_at
+      SELECT id, device_name, rp_id, device_type, backed_up, created_at, last_used_at
       FROM admin_passkeys
       WHERE user_id = ${session.userId}
       ORDER BY created_at DESC;

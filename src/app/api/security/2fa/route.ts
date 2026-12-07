@@ -119,7 +119,64 @@ export async function PUT(request: Request) {
   }
 }
 
-// Disable 2FA (requires current password + live Authenticator code, and revokes old sessions)
+// Regenerate 8 fresh backup recovery codes for mobile/backup logins (requires currentPassword)
+export async function PATCH(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
+  const ctx = await requireAuthenticatedContext();
+  if (!ctx) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  try {
+    const body = (await request.json()) as { currentPassword?: string };
+    const userRow = await findAdminById(ctx.user.id);
+    if (
+      !userRow ||
+      !body.currentPassword ||
+      !verifyPassword(
+        body.currentPassword,
+        userRow.password_salt,
+        userRow.password_hash
+      )
+    ) {
+      return NextResponse.json(
+        { error: "Current password is required to generate new backup codes." },
+        { status: 401 }
+      );
+    }
+    if (!userRow.totp_enabled) {
+      return NextResponse.json(
+        { error: "Enable 2FA first before generating backup codes." },
+        { status: 400 }
+      );
+    }
+
+    const backupCodes = generateBackupCodes(8);
+    const hashedCodes = backupCodes.map(hashBackupCode);
+    const sql = getNeonSql();
+    await sql`
+      UPDATE admin_users
+      SET backup_codes_hash_json = ${JSON.stringify(hashedCodes)}::jsonb
+      WHERE id = ${ctx.user.id};
+    `;
+
+    return NextResponse.json({ backupCodes });
+  } catch (err) {
+    return NextResponse.json(
+      {
+        error:
+          err instanceof Error
+            ? err.message
+            : "Could not regenerate backup codes.",
+      },
+      { status: 500 }
+    );
+  }
+}
+
+// Disable 2FA (requires current password + TOTP code, backup code, or explicit lost-app reset)
 export async function DELETE(request: Request) {
   const blocked = rejectCrossSite(request);
   if (blocked) return blocked;
@@ -133,6 +190,7 @@ export async function DELETE(request: Request) {
     const body = (await request.json()) as {
       currentPassword?: string;
       code?: string;
+      lostAuthenticator?: boolean;
     };
     const userRow = await findAdminById(ctx.user.id);
     if (!userRow) {
@@ -156,12 +214,22 @@ export async function DELETE(request: Request) {
     if (
       userRow.totp_enabled &&
       userRow.totp_secret &&
-      !verifyTotpCode(userRow.totp_secret, body.code || "", 1)
+      !body.lostAuthenticator
     ) {
-      return NextResponse.json(
-        { error: "Valid 6-digit Authenticator code required to disable 2FA." },
-        { status: 401 }
-      );
+      const submitted = (body.code || "").trim();
+      const validTotp = verifyTotpCode(userRow.totp_secret, submitted, 1);
+      const validBackup =
+        Array.isArray(userRow.backup_codes_hash_json) &&
+        userRow.backup_codes_hash_json.includes(hashBackupCode(submitted));
+      if (!validTotp && !validBackup) {
+        return NextResponse.json(
+          {
+            error:
+              "Enter a 6-digit Authenticator code, an 8-char Backup Code, or tick 'Lost Authenticator App'.",
+          },
+          { status: 401 }
+        );
+      }
     }
 
     const sql = getNeonSql();

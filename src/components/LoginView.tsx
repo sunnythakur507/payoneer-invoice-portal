@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { startAuthentication } from "@simplewebauthn/browser";
 import type { PublicKeyCredentialRequestOptionsJSON } from "@simplewebauthn/browser";
 import {
@@ -22,6 +22,8 @@ type BiometricStage =
   | "verifying"
   | "verified_success"
   | "verified_totp";
+
+const emptySubscribe = () => () => {};
 
 interface LoginViewProps {
   databaseConfigured: boolean;
@@ -49,6 +51,12 @@ export function LoginView({
   );
   const [error, setError] = useState<string | null>(null);
   const biometricLoading = biometricStage !== "idle";
+
+  const insecureHttpHost = useSyncExternalStore(
+    emptySubscribe,
+    () => (!window.isSecureContext ? window.location.host : null),
+    () => null
+  );
 
   // Silently wake Neon Postgres compute & schema cache in background as login card opens
   useEffect(() => {
@@ -96,6 +104,16 @@ export function LoginView({
   };
 
   const handleBiometricLogin = async () => {
+    if (
+      typeof window !== "undefined" &&
+      (!window.isSecureContext || !window.PublicKeyCredential)
+    ) {
+      setBiometricStage("idle");
+      setError(
+        `Face ID / Touch ID is blocked by mobile browsers over plain HTTP (${window.location.host}). Open your HTTPS Vercel deployment link on iPhone/Android to use Face ID, or sign in with Password above.`
+      );
+      return;
+    }
     setBiometricStage("preparing");
     setVerifiedDeviceName(null);
     setError(null);
@@ -161,7 +179,13 @@ export function LoginView({
     } catch (err) {
       setBiometricStage("idle");
       if (err instanceof Error && err.name === "NotAllowedError") {
-        setError("Face ID / Touch ID prompt cancelled or timed out.");
+        setError(
+          "Face ID / Touch ID was cancelled, timed out, or this phone does not have a passkey saved for this domain yet. Sign in with Password first, then register this device inside 2FA, Payoneer & Setup."
+        );
+      } else if (err instanceof Error && err.name === "SecurityError") {
+        setError(
+          "Biometric Face ID requires an HTTPS URL (like Vercel) and cannot run on plain HTTP IP addresses."
+        );
       } else {
         setError(
           err instanceof Error
@@ -277,6 +301,21 @@ export function LoginView({
             </span>
           </div>
         </div>
+      </div>
+    );
+  };
+
+  const renderHttpBiometricNotice = () => {
+    if (!insecureHttpHost) return null;
+    return (
+      <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-relaxed text-amber-950">
+        <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+        <span>
+          <strong>iPhone / Mobile HTTP Notice:</strong> Browsers block Face ID
+          on plain HTTP (<code>{insecureHttpHost}</code>). Use your{" "}
+          <strong>Vercel HTTPS</strong> link on iPhone for Face ID, or sign in
+          with <strong>Password</strong>.
+        </span>
       </div>
     );
   };
@@ -409,6 +448,8 @@ export function LoginView({
                 </div>
               </div>
 
+              {renderHttpBiometricNotice()}
+
               {renderBiometricProgress()}
 
               <button
@@ -445,6 +486,8 @@ export function LoginView({
                 Confirm your identity using your enrolled <strong>Face ID</strong>{" "}
                 or <strong>Touch ID</strong> passkey to continue.
               </p>
+
+              {renderHttpBiometricNotice()}
 
               {error ? (
                 <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
@@ -489,11 +532,21 @@ export function LoginView({
             </div>
           ) : (
             <form onSubmit={handleTotpSubmit} className="space-y-4">
-              <p className="text-xs leading-relaxed text-slate-600">
-                Open <strong>Google Authenticator</strong> on your phone and enter
-                the 6-digit verification code for <strong>@{username}</strong>{" "}
-                (or an 8-character recovery backup code).
-              </p>
+              <div className="space-y-1.5 text-xs leading-relaxed text-slate-600">
+                <p>
+                  Enter the 6-digit code for <strong>@{username}</strong> from{" "}
+                  <strong>Google Authenticator</strong> or iPhone&apos;s
+                  built-in <strong>Settings → Passwords</strong> (no extra app
+                  needed if saved in iCloud Keychain).
+                </p>
+                <p className="rounded-lg border border-indigo-100 bg-indigo-50/70 px-3 py-2 text-[11px] text-indigo-950">
+                  <strong>No app on this phone?</strong> Enter any 8-character{" "}
+                  <strong>Backup Code</strong> (e.g.{" "}
+                  <code>A1B2-C3D4</code>) generated on your Mac under{" "}
+                  <strong>2FA, Payoneer &amp; Setup</strong>, or reset 2FA from
+                  an already signed-in device.
+                </p>
+              </div>
 
               <div>
                 <label
@@ -513,6 +566,16 @@ export function LoginView({
                   className="mt-1 min-h-[46px] w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-center font-mono text-lg font-bold tracking-widest text-slate-900 focus:border-[#1F2A8A] focus:outline-none"
                 />
               </div>
+
+              {insecureHttpHost ? (
+                <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] leading-relaxed text-amber-950">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-600" />
+                  <span>
+                    Face ID cannot run on HTTP (<code>{insecureHttpHost}</code>
+                    ). Open your Vercel <strong>HTTPS</strong> URL on mobile.
+                  </span>
+                </div>
+              ) : null}
 
               {error ? (
                 <p className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">

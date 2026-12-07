@@ -103,6 +103,7 @@ export interface FxRatesSnapshot {
 export interface PasskeyDevicePublic {
   id: string;
   deviceName: string;
+  rpId: string;
   deviceType: string;
   backedUp: boolean;
   createdAt: string;

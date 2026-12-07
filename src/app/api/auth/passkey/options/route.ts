@@ -46,8 +46,9 @@ export async function POST(request: Request) {
 
     await ensureNeonSchema();
     const sql = getNeonSql();
+    const { rpID } = resolveWebAuthnRp(request);
 
-    // Fetch account + enrolled passkeys in 1 Neon HTTP transaction
+    // Fetch account + domain-matched enrolled passkeys in 1 Neon HTTP transaction
     const [userRows, passkeyRows] = await sql.transaction([
       sql`
         SELECT id, username FROM admin_users
@@ -58,7 +59,8 @@ export async function POST(request: Request) {
         SELECT p.id, p.transports_json
         FROM admin_passkeys p
         INNER JOIN admin_users u ON u.id = p.user_id
-        WHERE LOWER(u.username) = LOWER(${targetUsername});
+        WHERE LOWER(u.username) = LOWER(${targetUsername})
+          AND p.rp_id = ${rpID};
       `,
     ]);
 
@@ -66,15 +68,13 @@ export async function POST(request: Request) {
     if (userRows.length === 0 || passkeyRows.length === 0) {
       return NextResponse.json(
         {
-          error:
-            "Face ID / Touch ID is not set up for this account yet. Sign in with password first and register your device inside 2FA, Payoneer & Setup.",
+          error: `Face ID / Touch ID is not registered for "${rpID}" yet. Sign in with password first and register this device inside 2FA, Payoneer & Setup.`,
         },
         { status: 400 }
       );
     }
 
     const user = userRows[0] as { id: string; username: string };
-    const { rpID } = resolveWebAuthnRp(request);
     const options = await generateAuthenticationOptions({
       rpID,
       userVerification: "required",

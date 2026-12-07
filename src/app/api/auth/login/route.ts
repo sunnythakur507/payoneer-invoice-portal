@@ -23,6 +23,7 @@ import {
   MissingNeonConfigError,
   recordDbFailedLogin,
 } from "@/lib/neonDb";
+import { resolveWebAuthnRp } from "@/lib/webauthnConfig";
 
 export async function POST(request: Request) {
   const blocked = rejectCrossSite(request);
@@ -81,9 +82,10 @@ export async function POST(request: Request) {
     await clearDbLoginRateLimit(rateKey);
     const workspaceId = user.workspace_id || "ws-sunny";
 
-    // Strict Zero-Trust Hardware Biometric Gate (requires Face ID / Touch ID after password)
+    // Strict Zero-Trust Hardware Biometric Gate (only enforces passkeys registered on THIS domain rpID)
     if (user.require_passkey_after_password) {
-      const keys = await listUserPasskeySecrets(user.id);
+      const { rpID } = resolveWebAuthnRp(request);
+      const keys = await listUserPasskeySecrets(user.id, rpID);
       if (keys.length > 0) {
         const pendingPk = createPendingPasskeyToken(
           user.id,

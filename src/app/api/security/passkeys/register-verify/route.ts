@@ -96,12 +96,13 @@ export async function POST(request: Request) {
 
     await sql`
       INSERT INTO admin_passkeys (
-        id, user_id, device_name, public_key_b64, counter,
+        id, user_id, rp_id, device_name, public_key_b64, counter,
         transports_json, device_type, backed_up
       )
       VALUES (
         ${credential.id},
         ${ctx.user.id},
+        ${rpID},
         ${deviceName},
         ${publicKeyB64},
         ${credential.counter},
@@ -110,6 +111,7 @@ export async function POST(request: Request) {
         ${Boolean(credentialBackedUp)}
       )
       ON CONFLICT (id) DO UPDATE SET
+        rp_id = EXCLUDED.rp_id,
         device_name = EXCLUDED.device_name,
         public_key_b64 = EXCLUDED.public_key_b64,
         counter = EXCLUDED.counter;
