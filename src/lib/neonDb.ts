@@ -31,7 +31,7 @@ export function hasDatabaseUrl(): boolean {
   );
 }
 
-const SCHEMA_META_KEY = "schema_v5_passkeys_ready";
+const SCHEMA_META_KEY = "schema_v6_security_ready";
 
 const neonGlobal = globalThis as unknown as {
   __payoneerNeonSql?: NeonQueryFunction<false, false>;
@@ -107,6 +107,7 @@ export async function ensureNeonSchema(): Promise<void> {
         backup_codes_hash_json JSONB NOT NULL DEFAULT '[]'::jsonb,
         require_passkey_after_password BOOLEAN NOT NULL DEFAULT FALSE,
         passkey_bypasses_totp BOOLEAN NOT NULL DEFAULT TRUE,
+        session_version INTEGER NOT NULL DEFAULT 1,
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
     `;
@@ -119,6 +120,25 @@ export async function ensureNeonSchema(): Promise<void> {
     await sql`ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS backup_codes_hash_json JSONB NOT NULL DEFAULT '[]'::jsonb;`;
     await sql`ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS require_passkey_after_password BOOLEAN NOT NULL DEFAULT FALSE;`;
     await sql`ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS passkey_bypasses_totp BOOLEAN NOT NULL DEFAULT TRUE;`;
+    await sql`ALTER TABLE admin_users ADD COLUMN IF NOT EXISTS session_version INTEGER NOT NULL DEFAULT 1;`;
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS login_rate_limits (
+        key TEXT PRIMARY KEY,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        reset_at TIMESTAMPTZ NOT NULL
+      );
+    `;
+
+    await sql`
+      CREATE TABLE IF NOT EXISTS webhook_events (
+        id TEXT PRIMARY KEY,
+        workspace_id TEXT NOT NULL,
+        payoneer_ref TEXT NOT NULL DEFAULT '',
+        invoice_id TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+    `;
 
     await sql`
       CREATE TABLE IF NOT EXISTS admin_passkeys (
@@ -385,7 +405,60 @@ export interface DbAdminRow {
   backup_codes_hash_json: string[];
   require_passkey_after_password: boolean;
   passkey_bypasses_totp: boolean;
+  session_version: number;
   created_at: string;
+}
+
+const MAX_FAILED_ATTEMPTS = 6;
+const RATE_WINDOW_MS = 10 * 60 * 1000;
+
+export async function checkDbLoginRateLimit(key: string): Promise<{
+  allowed: boolean;
+  retryAfterSeconds?: number;
+}> {
+  await ensureNeonSchema();
+  const sql = getNeonSql();
+  const rows = await sql`
+    SELECT attempts, reset_at FROM login_rate_limits WHERE key = ${key} LIMIT 1;
+  `;
+  if (rows.length === 0) return { allowed: true };
+  const r = rows[0] as { attempts: number; reset_at: string };
+  const resetMs = new Date(r.reset_at).getTime();
+  if (resetMs <= Date.now()) {
+    return { allowed: true };
+  }
+  if (Number(r.attempts) >= MAX_FAILED_ATTEMPTS) {
+    return {
+      allowed: false,
+      retryAfterSeconds: Math.max(1, Math.ceil((resetMs - Date.now()) / 1000)),
+    };
+  }
+  return { allowed: true };
+}
+
+export async function recordDbFailedLogin(key: string): Promise<void> {
+  await ensureNeonSchema();
+  const sql = getNeonSql();
+  const nextReset = new Date(Date.now() + RATE_WINDOW_MS).toISOString();
+  await sql`
+    INSERT INTO login_rate_limits (key, attempts, reset_at)
+    VALUES (${key}, 1, ${nextReset})
+    ON CONFLICT (key) DO UPDATE SET
+      attempts = CASE
+        WHEN login_rate_limits.reset_at <= NOW() THEN 1
+        ELSE login_rate_limits.attempts + 1
+      END,
+      reset_at = CASE
+        WHEN login_rate_limits.reset_at <= NOW() THEN ${nextReset}::timestamptz
+        ELSE login_rate_limits.reset_at
+      END;
+  `;
+}
+
+export async function clearDbLoginRateLimit(key: string): Promise<void> {
+  await ensureNeonSchema();
+  const sql = getNeonSql();
+  await sql`DELETE FROM login_rate_limits WHERE key = ${key};`;
 }
 
 export async function findAdminByUsername(
@@ -397,7 +470,7 @@ export async function findAdminByUsername(
     SELECT id, username, full_name, password_salt, password_hash,
            is_super_admin, workspace_id, totp_enabled, totp_secret,
            backup_codes_hash_json, require_passkey_after_password,
-           passkey_bypasses_totp, created_at
+           passkey_bypasses_totp, session_version, created_at
     FROM admin_users
     WHERE LOWER(username) = LOWER(${username})
     LIMIT 1;
@@ -413,7 +486,7 @@ export async function findAdminById(id: string): Promise<DbAdminRow | null> {
     SELECT id, username, full_name, password_salt, password_hash,
            is_super_admin, workspace_id, totp_enabled, totp_secret,
            backup_codes_hash_json, require_passkey_after_password,
-           passkey_bypasses_totp, created_at
+           passkey_bypasses_totp, session_version, created_at
     FROM admin_users
     WHERE id = ${id}
     LIMIT 1;
@@ -435,35 +508,19 @@ export async function requireAuthenticatedContext(): Promise<{
   const rows = await sql`
     SELECT id, username, full_name, is_super_admin, workspace_id,
            totp_enabled, require_passkey_after_password,
-           passkey_bypasses_totp, created_at
+           passkey_bypasses_totp, session_version, created_at
     FROM admin_users
     WHERE id = ${session.userId} AND username = ${session.username}
     LIMIT 1;
   `;
   if (rows.length === 0) return null;
-  const r = rows[0] as {
-    id: string;
-    username: string;
-    full_name: string;
-    is_super_admin: boolean;
-    workspace_id: string;
-    totp_enabled: boolean;
-    require_passkey_after_password: boolean;
-    passkey_bypasses_totp: boolean;
-    created_at: string;
-  };
+  const r = rows[0] as Record<string, unknown>;
+  const currentSv = Number(r.session_version) || 1;
+  if (currentSv !== (session.sv ?? 1)) {
+    return null;
+  }
 
-  const user: AdminUserPublic = {
-    id: r.id,
-    username: r.username,
-    fullName: r.full_name,
-    isSuperAdmin: Boolean(r.is_super_admin),
-    workspaceId: r.workspace_id || "ws-sunny",
-    totpEnabled: Boolean(r.totp_enabled),
-    requirePasskeyAfterPassword: Boolean(r.require_passkey_after_password),
-    passkeyBypassesTotp: r.passkey_bypasses_totp !== false,
-    createdAt: new Date(r.created_at).toISOString(),
-  };
+  const user = mapAdminUserPublic(r);
 
   let activeWorkspaceId = user.workspaceId;
   if (user.isSuperAdmin && session.activeWorkspaceId) {
@@ -501,6 +558,7 @@ export function mapAdminUserPublic(r: Record<string, unknown>): AdminUserPublic 
     totpEnabled: Boolean(r.totp_enabled),
     requirePasskeyAfterPassword: Boolean(r.require_passkey_after_password),
     passkeyBypassesTotp: r.passkey_bypasses_totp !== false,
+    sessionVersion: Number(r.session_version) || 1,
     createdAt: new Date(String(r.created_at)).toISOString(),
   };
 }
@@ -518,13 +576,20 @@ function mapPasskeyPublic(r: Record<string, unknown>): PasskeyDevicePublic {
   };
 }
 
+export function maskWebhookSecret(secret: string): string {
+  const s = secret.trim();
+  if (!s) return "";
+  if (s.length <= 8) return "whsec_••••••••";
+  return `whsec_••••••••${s.slice(-6)}`;
+}
+
 function mapWorkspaceRow(r: Record<string, unknown>): WorkspaceSummary {
   return {
     id: String(r.id),
     slug: String(r.slug),
     displayName: String(r.display_name),
     isDemo: Boolean(r.is_demo),
-    webhookSecret: String(r.webhook_secret || ""),
+    webhookSecretPreview: maskWebhookSecret(String(r.webhook_secret || "")),
     createdAt: new Date(String(r.created_at)).toISOString(),
   };
 }
@@ -727,7 +792,7 @@ export async function loadBootstrapForSession(): Promise<BootstrapPayload | null
     sql`
       SELECT id, username, full_name, is_super_admin, workspace_id,
              totp_enabled, require_passkey_after_password,
-             passkey_bypasses_totp, created_at
+             passkey_bypasses_totp, session_version, created_at
       FROM admin_users
       WHERE id = ${session.userId} AND username = ${session.username}
       LIMIT 1;
@@ -742,7 +807,11 @@ export async function loadBootstrapForSession(): Promise<BootstrapPayload | null
   ]);
 
   if (userRows.length === 0) return null;
-  const user = mapAdminUserPublic(userRows[0] as Record<string, unknown>);
+  const rawUser = userRows[0] as Record<string, unknown>;
+  if ((Number(rawUser.session_version) || 1) !== (session.sv ?? 1)) {
+    return null;
+  }
+  const user = mapAdminUserPublic(rawUser);
   const allWorkspaces = wsRows.map((row) =>
     mapWorkspaceRow(row as Record<string, unknown>)
   );

@@ -3,6 +3,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { cookies } from "next/headers";
 
+import { NextResponse } from "next/server";
+
 export const SESSION_COOKIE_NAME = "inv_admin_session";
 export const PENDING_2FA_COOKIE_NAME = "inv_2fa_pending";
 export const PENDING_PASSKEY_COOKIE_NAME = "inv_passkey_pending";
@@ -11,40 +13,43 @@ const SESSION_TTL_SECONDS = 60 * 60 * 24 * 14; // 14 days
 const SESSION_TTL_MS = 1000 * SESSION_TTL_SECONDS;
 const CHALLENGE_TTL_MS = 1000 * 60 * 5; // 5 minutes
 
-const loginAttempts = new Map<string, { count: number; resetAt: number }>();
-const MAX_FAILED_LOGINS = 6;
-const LOCKOUT_MS = 10 * 60 * 1000;
-
-export function checkLoginRateLimit(key: string): {
-  allowed: boolean;
-  retryAfterSeconds?: number;
-} {
-  const now = Date.now();
-  const entry = loginAttempts.get(key);
-  if (!entry || entry.resetAt <= now) {
-    return { allowed: true };
-  }
-  if (entry.count >= MAX_FAILED_LOGINS) {
-    return {
-      allowed: false,
-      retryAfterSeconds: Math.ceil((entry.resetAt - now) / 1000),
-    };
-  }
-  return { allowed: true };
+export function getClientIp(request: Request): string {
+  const vercelIp = request.headers.get("x-vercel-forwarded-for")?.split(",")[0]?.trim();
+  const cfIp = request.headers.get("cf-connecting-ip")?.trim();
+  const realIp = request.headers.get("x-real-ip")?.trim();
+  const fwdIp = request.headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  return vercelIp || cfIp || realIp || fwdIp || "local";
 }
 
-export function recordFailedLogin(key: string): void {
-  const now = Date.now();
-  const entry = loginAttempts.get(key);
-  if (!entry || entry.resetAt <= now) {
-    loginAttempts.set(key, { count: 1, resetAt: now + LOCKOUT_MS });
-  } else {
-    entry.count += 1;
+export function assertSameOrigin(request: Request): boolean {
+  const fetchSite = request.headers.get("sec-fetch-site");
+  if (fetchSite === "cross-site") {
+    return false;
+  }
+  const origin = request.headers.get("origin");
+  if (!origin) {
+    return true;
+  }
+  const requestHost =
+    request.headers.get("x-forwarded-host") || request.headers.get("host");
+  if (!requestHost) {
+    return false;
+  }
+  try {
+    return new URL(origin).host.toLowerCase() === requestHost.toLowerCase();
+  } catch {
+    return false;
   }
 }
 
-export function clearLoginRateLimit(key: string): void {
-  loginAttempts.delete(key);
+export function rejectCrossSite(request: Request): NextResponse | null {
+  if (!assertSameOrigin(request)) {
+    return NextResponse.json(
+      { error: "Cross-origin state-changing request blocked." },
+      { status: 403 }
+    );
+  }
+  return null;
 }
 
 let volatileSecret: string | null = null;
@@ -104,6 +109,7 @@ export interface SessionPayload {
   userId: string;
   username: string;
   activeWorkspaceId: string;
+  sv?: number;
   exp: number;
 }
 
@@ -140,13 +146,15 @@ function verifyHmacToken<T>(token: string | undefined): T | null {
 export function createSessionToken(
   userId: string,
   username: string,
-  activeWorkspaceId: string
+  activeWorkspaceId: string,
+  sessionVersion = 1
 ): string {
   return signPayload({
     kind: "session",
     userId,
     username,
     activeWorkspaceId,
+    sv: sessionVersion,
     exp: Date.now() + SESSION_TTL_MS,
   });
 }
@@ -237,6 +245,36 @@ export function verifyWebAuthnChallengeToken(
     return null;
   }
   return payload;
+}
+
+export interface TotpSetupPayload {
+  secret: string;
+  userId: string;
+  exp: number;
+}
+
+export function createTotpSetupToken(userId: string, secret: string): string {
+  return signPayload({
+    secret,
+    userId,
+    exp: Date.now() + 1000 * 60 * 10,
+  } satisfies TotpSetupPayload);
+}
+
+export function verifyTotpSetupToken(
+  token: string | undefined,
+  expectedUserId: string
+): string | null {
+  const payload = verifyHmacToken<TotpSetupPayload>(token);
+  if (
+    !payload ||
+    !payload.secret ||
+    payload.userId !== expectedUserId ||
+    payload.exp < Date.now()
+  ) {
+    return null;
+  }
+  return payload.secret;
 }
 
 export async function getAdminSession(): Promise<SessionPayload | null> {

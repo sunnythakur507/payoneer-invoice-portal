@@ -1,23 +1,28 @@
 import { NextResponse } from "next/server";
 import {
-  checkLoginRateLimit,
-  clearLoginRateLimit,
   createSessionToken,
+  getClientIp,
   getPending2faChallenge,
   PENDING_2FA_COOKIE_NAME,
-  recordFailedLogin,
+  rejectCrossSite,
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE,
 } from "@/lib/auth";
 import {
+  checkDbLoginRateLimit,
+  clearDbLoginRateLimit,
   findAdminById,
   getNeonSql,
   loadBootstrapForUser,
   mapAdminUserPublic,
+  recordDbFailedLogin,
 } from "@/lib/neonDb";
 import { hashBackupCode, verifyTotpCode } from "@/lib/totp";
 
 export async function POST(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   try {
     const challenge = await getPending2faChallenge();
     if (!challenge) {
@@ -27,10 +32,9 @@ export async function POST(request: Request) {
       );
     }
 
-    const ip =
-      request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+    const ip = getClientIp(request);
     const rateKey = `2fa:${ip}:${challenge.username}`;
-    const limit = checkLoginRateLimit(rateKey);
+    const limit = await checkDbLoginRateLimit(rateKey);
     if (!limit.allowed) {
       return NextResponse.json(
         {
@@ -75,16 +79,21 @@ export async function POST(request: Request) {
     }
 
     if (!valid) {
-      recordFailedLogin(rateKey);
+      await recordDbFailedLogin(rateKey);
       return NextResponse.json(
         { error: "Invalid Authenticator code. Check device time or use a backup code." },
         { status: 401 }
       );
     }
 
-    clearLoginRateLimit(rateKey);
+    await clearDbLoginRateLimit(rateKey);
     const workspaceId = user.workspace_id || challenge.activeWorkspaceId || "ws-sunny";
-    const sessionToken = createSessionToken(user.id, user.username, workspaceId);
+    const sessionToken = createSessionToken(
+      user.id,
+      user.username,
+      workspaceId,
+      Number(user.session_version) || 1
+    );
     const publicUser = mapAdminUserPublic(
       user as unknown as Record<string, unknown>
     );

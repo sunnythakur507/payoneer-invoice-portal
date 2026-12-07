@@ -1,11 +1,13 @@
 import { NextResponse } from "next/server";
 import { generateAuthenticationOptions } from "@simplewebauthn/server";
 import {
-  checkLoginRateLimit,
   createWebAuthnChallengeToken,
+  getClientIp,
   getPendingPasskeyChallenge,
+  rejectCrossSite,
 } from "@/lib/auth";
 import {
+  checkDbLoginRateLimit,
   ensureNeonSchema,
   getNeonSql,
   hasDatabaseUrl,
@@ -13,6 +15,9 @@ import {
 import { resolveWebAuthnRp } from "@/lib/webauthnConfig";
 
 export async function POST(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   if (!hasDatabaseUrl()) {
     return NextResponse.json(
       { error: "Neon DATABASE_URL not configured.", needsSetup: true },
@@ -21,9 +26,8 @@ export async function POST(request: Request) {
   }
 
   try {
-    const ip =
-      request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
-    const rateCheck = checkLoginRateLimit(`passkey:${ip}`);
+    const ip = getClientIp(request);
+    const rateCheck = await checkDbLoginRateLimit(`passkey:${ip}`);
     if (!rateCheck.allowed) {
       return NextResponse.json(
         {
@@ -58,18 +62,12 @@ export async function POST(request: Request) {
       `,
     ]);
 
-    if (userRows.length === 0) {
-      return NextResponse.json(
-        { error: "Account not found." },
-        { status: 404 }
-      );
-    }
-
-    if (passkeyRows.length === 0) {
+    // Uniform error response prevents username/passkey enumeration
+    if (userRows.length === 0 || passkeyRows.length === 0) {
       return NextResponse.json(
         {
           error:
-            "No Face ID / Touch ID passkey enrolled for this user yet. Sign in with password first and register your device inside 2FA, Payoneer & Setup.",
+            "Face ID / Touch ID is not set up for this account yet. Sign in with password first and register your device inside 2FA, Payoneer & Setup.",
         },
         { status: 400 }
       );

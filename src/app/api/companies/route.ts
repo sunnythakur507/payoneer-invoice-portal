@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
+import { rejectCrossSite } from "@/lib/auth";
 import {
   getNeonSql,
   listCompanies,
@@ -19,6 +20,9 @@ export async function GET() {
 }
 
 export async function POST(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   const ctx = await requireAuthenticatedContext();
   if (!ctx) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -77,6 +81,9 @@ export async function POST(request: Request) {
 }
 
 export async function PUT(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   const ctx = await requireAuthenticatedContext();
   if (!ctx) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -128,6 +135,9 @@ export async function PUT(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   const ctx = await requireAuthenticatedContext();
   if (!ctx) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

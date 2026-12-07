@@ -3,33 +3,37 @@ import { NextResponse } from "next/server";
 import { verifyAuthenticationResponse } from "@simplewebauthn/server";
 import type { AuthenticationResponseJSON } from "@simplewebauthn/server";
 import {
-  checkLoginRateLimit,
-  clearLoginRateLimit,
   createPending2faToken,
   createSessionToken,
+  getClientIp,
   PENDING_2FA_COOKIE_NAME,
   PENDING_CHALLENGE_MAX_AGE,
   PENDING_PASSKEY_COOKIE_NAME,
-  recordFailedLogin,
+  rejectCrossSite,
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE,
   verifyWebAuthnChallengeToken,
 } from "@/lib/auth";
 import {
+  checkDbLoginRateLimit,
+  clearDbLoginRateLimit,
   DbAdminRow,
   DbPasskeyRow,
   ensureNeonSchema,
   getNeonSql,
   loadBootstrapForUser,
   mapAdminUserPublic,
+  recordDbFailedLogin,
 } from "@/lib/neonDb";
 import { resolveWebAuthnRp } from "@/lib/webauthnConfig";
 
 export async function POST(request: Request) {
-  const ip =
-    request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
+  const ip = getClientIp(request);
   const rateKey = `passkey:${ip}`;
-  const rateCheck = checkLoginRateLimit(rateKey);
+  const rateCheck = await checkDbLoginRateLimit(rateKey);
   if (!rateCheck.allowed) {
     return NextResponse.json(
       {
@@ -77,7 +81,7 @@ export async function POST(request: Request) {
         SELECT id, username, full_name, password_salt, password_hash,
                is_super_admin, workspace_id, totp_enabled, totp_secret,
                backup_codes_hash_json, require_passkey_after_password,
-               passkey_bypasses_totp, created_at
+               passkey_bypasses_totp, session_version, created_at
         FROM admin_users
         WHERE id = ${ch.userId}
         LIMIT 1;
@@ -85,7 +89,7 @@ export async function POST(request: Request) {
     ]);
 
     if (consumedRows.length === 0) {
-      recordFailedLogin(rateKey);
+      await recordDbFailedLogin(rateKey);
       return NextResponse.json(
         { error: "Biometric challenge already used or replayed." },
         { status: 400 }
@@ -94,7 +98,7 @@ export async function POST(request: Request) {
 
     const storedKey = pkRows[0] as DbPasskeyRow | undefined;
     if (!storedKey || storedKey.user_id !== ch.userId) {
-      recordFailedLogin(rateKey);
+      await recordDbFailedLogin(rateKey);
       return NextResponse.json(
         { error: "Unrecognized hardware passkey credential." },
         { status: 401 }
@@ -126,7 +130,7 @@ export async function POST(request: Request) {
     });
 
     if (!verification.verified || !verification.authenticationInfo.userVerified) {
-      recordFailedLogin(rateKey);
+      await recordDbFailedLogin(rateKey);
       return NextResponse.json(
         { error: "Biometric verification did not succeed." },
         { status: 401 }
@@ -137,14 +141,14 @@ export async function POST(request: Request) {
     const newCounter = verification.authenticationInfo.newCounter;
     // Strict anti-clone replay check when authenticator implements monotonic counters
     if (oldCounter > 0 && newCounter <= oldCounter) {
-      recordFailedLogin(rateKey);
+      await recordDbFailedLogin(rateKey);
       return NextResponse.json(
         { error: "Possible cloned passkey detected. Login blocked." },
         { status: 401 }
       );
     }
 
-    clearLoginRateLimit(rateKey);
+    await clearDbLoginRateLimit(rateKey);
     const workspaceId = user.workspace_id || "ws-sunny";
     const passkeyCountsAsMfa = user.passkey_bypasses_totp !== false;
 
@@ -189,7 +193,12 @@ export async function POST(request: Request) {
       loadBootstrapForUser(publicUser, workspaceId),
     ]);
 
-    const sessionToken = createSessionToken(user.id, user.username, workspaceId);
+    const sessionToken = createSessionToken(
+      user.id,
+      user.username,
+      workspaceId,
+      Number(user.session_version) || 1
+    );
     const res = NextResponse.json({
       nextStep: "authenticated",
       verifiedDeviceName: storedKey.device_name,
@@ -206,7 +215,7 @@ export async function POST(request: Request) {
     });
     return res;
   } catch (err) {
-    recordFailedLogin(rateKey);
+    await recordDbFailedLogin(rateKey).catch(() => {});
     return NextResponse.json(
       {
         error:

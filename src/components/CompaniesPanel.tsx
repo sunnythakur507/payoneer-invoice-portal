@@ -38,6 +38,15 @@ export function CompaniesPanel({
   const [error, setError] = useState<string | null>(null);
 
   const statsByCompany = useMemo(() => {
+    interface YearStats {
+      year: string;
+      count: number;
+      hours: number;
+      completedByCurrency: Record<string, number>;
+      pendingByCurrency: Record<string, number>;
+      inrTotal: number;
+    }
+
     const map = new Map<
       string,
       {
@@ -46,8 +55,11 @@ export function CompaniesPanel({
         completedByCurrency: Record<string, number>;
         pendingByCurrency: Record<string, number>;
         inrTotal: number;
+        yearly: YearStats[];
       }
     >();
+
+    const yearMaps = new Map<string, Map<string, YearStats>>();
 
     for (const inv of invoices) {
       const key =
@@ -63,21 +75,56 @@ export function CompaniesPanel({
         completedByCurrency: {},
         pendingByCurrency: {},
         inrTotal: 0,
+        yearly: [],
+      };
+
+      const yMap = yearMaps.get(key) || new Map<string, YearStats>();
+      const invDate = (inv.paymentReceivedDate || inv.submittedDate || "").trim();
+      const year = /^\d{4}/.test(invDate)
+        ? invDate.slice(0, 4)
+        : new Date().getFullYear().toString();
+      const yBucket = yMap.get(year) || {
+        year,
+        count: 0,
+        hours: 0,
+        completedByCurrency: {},
+        pendingByCurrency: {},
+        inrTotal: 0,
       };
 
       bucket.count += 1;
       bucket.hours += inv.totalHours;
+      yBucket.count += 1;
+      yBucket.hours += inv.totalHours;
+
       if (inv.paymentStatus === "completed") {
         bucket.completedByCurrency[inv.currency] =
           (bucket.completedByCurrency[inv.currency] || 0) + inv.totalAmount;
+        yBucket.completedByCurrency[inv.currency] =
+          (yBucket.completedByCurrency[inv.currency] || 0) + inv.totalAmount;
         if (inv.receivedInrAmount) {
           bucket.inrTotal += inv.receivedInrAmount;
+          yBucket.inrTotal += inv.receivedInrAmount;
         }
       } else {
         bucket.pendingByCurrency[inv.currency] =
           (bucket.pendingByCurrency[inv.currency] || 0) + inv.totalAmount;
+        yBucket.pendingByCurrency[inv.currency] =
+          (yBucket.pendingByCurrency[inv.currency] || 0) + inv.totalAmount;
       }
+
+      yMap.set(year, yBucket);
+      yearMaps.set(key, yMap);
       map.set(key, bucket);
+    }
+
+    for (const [key, bucket] of map.entries()) {
+      const yMap = yearMaps.get(key);
+      if (yMap) {
+        bucket.yearly = Array.from(yMap.values()).sort((a, b) =>
+          b.year.localeCompare(a.year)
+        );
+      }
     }
 
     return map;
@@ -245,33 +292,89 @@ export function CompaniesPanel({
                     </div>
                   </div>
 
-                  <div className="mt-4 grid grid-cols-2 gap-2 rounded-lg bg-slate-50 p-3 text-xs">
-                    <div>
-                      <span className="text-[11px] text-slate-500">
-                        Invoices / Hours
+                  <div className="mt-4 space-y-3 rounded-lg bg-slate-50 p-3 text-xs">
+                    <div className="flex items-center justify-between border-b border-slate-200/70 pb-1.5">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                        Lifetime Earnings (All Years)
                       </span>
-                      <p className="font-mono font-bold text-slate-900">
+                      <span className="font-mono text-[11px] font-semibold text-slate-600">
                         {st?.count || 0} inv • {st?.hours || 0}h
-                      </p>
-                    </div>
-                    <div>
-                      <span className="text-[11px] text-slate-500">
-                        INR Settled
                       </span>
-                      <p className="font-mono font-bold text-emerald-700">
-                        ₹{(st?.inrTotal || 0).toLocaleString("en-IN")}
-                      </p>
                     </div>
-                    <div className="col-span-2 border-t border-slate-200/70 pt-2">
-                      <p className="text-[11px] text-emerald-800">
-                        Completed: <strong>{completedStr || "None yet"}</strong>
-                      </p>
-                      {pendingStr ? (
-                        <p className="text-[11px] text-amber-800">
-                          Pending: <strong>{pendingStr}</strong>
+
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <span className="text-[11px] text-slate-500">
+                          Lifetime INR
+                        </span>
+                        <p className="font-mono text-sm font-bold text-emerald-700">
+                          ₹{(st?.inrTotal || 0).toLocaleString("en-IN")}
                         </p>
-                      ) : null}
+                      </div>
+                      <div>
+                        <span className="text-[11px] text-slate-500">
+                          Paid / Pending
+                        </span>
+                        <p className="font-mono font-bold text-emerald-800">
+                          {completedStr || "₹0 / $0"}
+                        </p>
+                        {pendingStr ? (
+                          <p className="font-mono text-[11px] font-semibold text-amber-700">
+                            +{pendingStr} pend
+                          </p>
+                        ) : null}
+                      </div>
                     </div>
+
+                    {st && st.yearly.length > 0 ? (
+                      <div className="border-t border-slate-200/70 pt-2">
+                        <p className="mb-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                          Per-Year Breakdown
+                        </p>
+                        <div className="space-y-1.5">
+                          {st.yearly.map((yr) => {
+                            const yrPaid = Object.entries(yr.completedByCurrency)
+                              .map(([cur, val]) =>
+                                formatPdfTotal(val, cur as CurrencyCode)
+                              )
+                              .join(" + ");
+                            const yrPend = Object.entries(yr.pendingByCurrency)
+                              .map(([cur, val]) =>
+                                formatPdfTotal(val, cur as CurrencyCode)
+                              )
+                              .join(" + ");
+                            return (
+                              <div
+                                key={yr.year}
+                                className="flex items-center justify-between gap-2 rounded border border-slate-200 bg-white px-2.5 py-1.5 text-[11px]"
+                              >
+                                <div>
+                                  <span className="font-mono font-bold text-slate-900">
+                                    {yr.year}
+                                  </span>
+                                  <span className="ml-1.5 text-slate-500">
+                                    {yr.count} inv • {yr.hours}h
+                                  </span>
+                                </div>
+                                <div className="text-right font-mono">
+                                  <span className="font-semibold text-slate-900">
+                                    {yrPaid || yrPend || "-"}
+                                  </span>
+                                  {yrPaid && yrPend ? (
+                                    <span className="ml-1 text-[10px] text-amber-700">
+                                      (+{yrPend})
+                                    </span>
+                                  ) : null}
+                                  <span className="ml-2 text-emerald-700">
+                                    ₹{yr.inrTotal.toLocaleString("en-IN")}
+                                  </span>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
                   </div>
                 </div>
 

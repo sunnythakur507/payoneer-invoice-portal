@@ -34,16 +34,20 @@ export function PortalShell({
     }
   };
 
-  const handleLogout = async () => {
+  const handleLogout = async (allDevices = false) => {
     try {
       await fetch("/api/auth/logout", {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ allDevices }),
         cache: "no-store",
       });
     } finally {
       setData(null);
       setStatusNotice(
-        "Signed out securely. Log in with password or Face ID / Touch ID."
+        allDevices
+          ? "Logged out & revoked all active sessions across all devices."
+          : "Signed out securely. Log in with password or Face ID / Touch ID."
       );
     }
   };
@@ -63,7 +67,8 @@ export function PortalShell({
     <InvoiceDashboard
       initialData={data}
       todayYmd={todayYmd}
-      onLogout={handleLogout}
+      onLogout={() => handleLogout(false)}
+      onLogoutAllDevices={() => handleLogout(true)}
     />
   );
 }

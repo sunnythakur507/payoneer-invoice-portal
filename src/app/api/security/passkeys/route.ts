@@ -1,5 +1,5 @@
 import { NextResponse } from "next/server";
-import { verifyPassword } from "@/lib/auth";
+import { rejectCrossSite, verifyPassword } from "@/lib/auth";
 import {
   findAdminById,
   getNeonSql,
@@ -23,6 +23,9 @@ export async function GET() {
 }
 
 export async function PUT(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   const ctx = await requireAuthenticatedContext();
   if (!ctx) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -31,6 +34,7 @@ export async function PUT(request: Request) {
   const body = (await request.json()) as {
     requirePasskeyAfterPassword?: boolean;
     passkeyBypassesTotp?: boolean;
+    currentPassword?: string;
   };
   const passkeys = await listUserPasskeys(ctx.user.id);
 
@@ -54,6 +58,34 @@ export async function PUT(request: Request) {
     );
   }
 
+  // Require current password verification when relaxing MFA protections
+  const isWeakeningStrict =
+    ctx.user.requirePasskeyAfterPassword && !nextRequireFlag;
+  const isEnablingBypass =
+    !ctx.user.passkeyBypassesTotp && nextBypassFlag;
+
+  if (isWeakeningStrict || isEnablingBypass) {
+    const userRow = await findAdminById(ctx.user.id);
+    if (
+      !userRow ||
+      !body.currentPassword ||
+      !verifyPassword(
+        body.currentPassword,
+        userRow.password_salt,
+        userRow.password_hash
+      )
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "Enter your current password to relax hardware Face ID / 2FA enforcement.",
+          requiresPassword: true,
+        },
+        { status: 401 }
+      );
+    }
+  }
+
   const sql = getNeonSql();
   await sql`
     UPDATE admin_users
@@ -70,6 +102,9 @@ export async function PUT(request: Request) {
 }
 
 export async function DELETE(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   const ctx = await requireAuthenticatedContext();
   if (!ctx) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

@@ -1,6 +1,14 @@
 import { NextResponse } from "next/server";
-import { hashPassword } from "@/lib/auth";
 import {
+  createSessionToken,
+  hashPassword,
+  rejectCrossSite,
+  SESSION_COOKIE_NAME,
+  SESSION_MAX_AGE,
+  verifyPassword,
+} from "@/lib/auth";
+import {
+  findAdminById,
   getIssuerProfile,
   getNeonSql,
   requireAuthenticatedContext,
@@ -8,6 +16,9 @@ import {
 import { CurrencyCode } from "@/types/invoice";
 
 export async function PUT(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   const ctx = await requireAuthenticatedContext();
   if (!ctx) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
@@ -23,28 +34,58 @@ export async function PUT(request: Request) {
       defaultCurrency?: CurrencyCode;
       defaultHourlyRate?: number;
       payoneerEmail?: string;
+      currentPassword?: string;
       newPassword?: string;
     };
 
     const sql = getNeonSql();
+    let rotatedSessionToken: string | null = null;
 
     if (
       body.newPassword !== undefined &&
       body.newPassword.trim().length > 0
     ) {
       const nextPwd = body.newPassword.trim();
-      if (nextPwd.length < 6) {
+      if (nextPwd.length < 10) {
         return NextResponse.json(
-          { error: "Password must be at least 6 characters." },
+          { error: "New password must be at least 10 characters long." },
           { status: 400 }
         );
       }
+
+      const userRow = await findAdminById(ctx.user.id);
+      if (
+        !userRow ||
+        !body.currentPassword ||
+        !verifyPassword(
+          body.currentPassword,
+          userRow.password_salt,
+          userRow.password_hash
+        )
+      ) {
+        return NextResponse.json(
+          { error: "Current password is required and must match to set a new password." },
+          { status: 401 }
+        );
+      }
+
       const { salt, hash } = hashPassword(nextPwd);
-      await sql`
+      const updatedUser = await sql`
         UPDATE admin_users
-        SET password_salt = ${salt}, password_hash = ${hash}
-        WHERE id = ${ctx.user.id};
+        SET
+          password_salt = ${salt},
+          password_hash = ${hash},
+          session_version = session_version + 1
+        WHERE id = ${ctx.user.id}
+        RETURNING session_version;
       `;
+      const newSv = Number(updatedUser[0]?.session_version) || 2;
+      rotatedSessionToken = createSessionToken(
+        ctx.user.id,
+        ctx.user.username,
+        ctx.activeWorkspaceId,
+        newSv
+      );
     }
 
     if (body.fullName !== undefined) {
@@ -66,7 +107,20 @@ export async function PUT(request: Request) {
     }
 
     const profile = await getIssuerProfile(ctx.activeWorkspaceId);
-    return NextResponse.json({ profile });
+    const res = NextResponse.json({
+      profile,
+      passwordRotated: Boolean(rotatedSessionToken),
+    });
+    if (rotatedSessionToken) {
+      res.cookies.set(SESSION_COOKIE_NAME, rotatedSessionToken, {
+        httpOnly: true,
+        sameSite: "lax",
+        path: "/",
+        maxAge: SESSION_MAX_AGE,
+        secure: process.env.NODE_ENV === "production",
+      });
+    }
+    return res;
   } catch (err) {
     return NextResponse.json(
       {

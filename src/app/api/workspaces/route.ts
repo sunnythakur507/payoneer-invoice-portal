@@ -3,20 +3,27 @@ import { NextResponse } from "next/server";
 import {
   createSessionToken,
   hashPassword,
+  rejectCrossSite,
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE,
+  verifyPassword,
 } from "@/lib/auth";
 import {
+  findAdminById,
   getIssuerProfile,
   getNeonSql,
   listCompanies,
   listInvoices,
   listWorkspacesForUser,
+  maskWebhookSecret,
   requireAuthenticatedContext,
 } from "@/lib/neonDb";
 import { CurrencyCode, InvoiceLineItem } from "@/types/invoice";
 
 export async function POST(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   const ctx = await requireAuthenticatedContext();
   if (!ctx || !ctx.user.isSuperAdmin) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
@@ -86,16 +93,18 @@ export async function POST(request: Request) {
 
     // Optionally provision dedicated standalone login strictly scoped to this new workspace
     let createdLoginUsername: string | null = null;
-    if (
-      body.tenantUsername &&
-      body.tenantUsername.trim() &&
-      body.tenantPassword &&
-      body.tenantPassword.trim().length >= 6
-    ) {
+    if (body.tenantUsername && body.tenantUsername.trim()) {
       const tUser = body.tenantUsername.trim().toLowerCase();
+      const tPwd = (body.tenantPassword || "").trim();
       if (!/^[a-z0-9_.-]{3,32}$/.test(tUser)) {
         return NextResponse.json(
           { error: "Client username must be 3-32 chars (a-z, 0-9, _, -, .)." },
+          { status: 400 }
+        );
+      }
+      if (tPwd.length < 10) {
+        return NextResponse.json(
+          { error: "Client login password must be at least 10 characters." },
           { status: 400 }
         );
       }
@@ -108,7 +117,7 @@ export async function POST(request: Request) {
           { status: 409 }
         );
       }
-      const { salt, hash } = hashPassword(body.tenantPassword.trim());
+      const { salt, hash } = hashPassword(tPwd);
       await sql`
         INSERT INTO admin_users (
           id, username, full_name, password_salt, password_hash,
@@ -223,7 +232,12 @@ export async function POST(request: Request) {
       listInvoices(wsId),
     ]);
     const activeWorkspace = workspaces.find((w) => w.id === wsId) || workspaces[0];
-    const newSessionToken = createSessionToken(ctx.user.id, ctx.user.username, wsId);
+    const newSessionToken = createSessionToken(
+      ctx.user.id,
+      ctx.user.username,
+      wsId,
+      ctx.user.sessionVersion
+    );
 
     const res = NextResponse.json(
       {
@@ -253,6 +267,9 @@ export async function POST(request: Request) {
 }
 
 export async function PUT(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   const ctx = await requireAuthenticatedContext();
   if (!ctx || !ctx.user.isSuperAdmin) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
@@ -275,7 +292,12 @@ export async function PUT(request: Request) {
     listInvoices(target.id),
   ]);
 
-  const token = createSessionToken(ctx.user.id, ctx.user.username, target.id);
+  const token = createSessionToken(
+    ctx.user.id,
+    ctx.user.username,
+    target.id,
+    ctx.user.sessionVersion
+  );
   const res = NextResponse.json({
     activeWorkspace: target,
     workspaces,
@@ -293,7 +315,71 @@ export async function PUT(request: Request) {
   return res;
 }
 
+export async function PATCH(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
+  const ctx = await requireAuthenticatedContext();
+  if (!ctx) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  try {
+    const body = (await request.json()) as {
+      action?: "reveal_secret" | "rotate_secret";
+      currentPassword?: string;
+    };
+
+    const userRow = await findAdminById(ctx.user.id);
+    if (
+      !userRow ||
+      !body.currentPassword ||
+      !verifyPassword(
+        body.currentPassword,
+        userRow.password_salt,
+        userRow.password_hash
+      )
+    ) {
+      return NextResponse.json(
+        { error: "Current password is required to access or rotate webhook secret." },
+        { status: 401 }
+      );
+    }
+
+    const sql = getNeonSql();
+    if (body.action === "rotate_secret") {
+      const nextSecret = crypto.randomBytes(24).toString("hex");
+      await sql`
+        UPDATE workspaces
+        SET webhook_secret = ${nextSecret}
+        WHERE id = ${ctx.activeWorkspaceId};
+      `;
+      return NextResponse.json({
+        webhookSecret: nextSecret,
+        webhookSecretPreview: maskWebhookSecret(nextSecret),
+      });
+    }
+
+    const rows = await sql`
+      SELECT webhook_secret FROM workspaces WHERE id = ${ctx.activeWorkspaceId} LIMIT 1;
+    `;
+    const secret = String(rows[0]?.webhook_secret || "");
+    return NextResponse.json({
+      webhookSecret: secret,
+      webhookSecretPreview: maskWebhookSecret(secret),
+    });
+  } catch (err) {
+    return NextResponse.json(
+      { error: err instanceof Error ? err.message : "Failed to access webhook secret." },
+      { status: 500 }
+    );
+  }
+}
+
 export async function DELETE(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   const ctx = await requireAuthenticatedContext();
   if (!ctx || !ctx.user.isSuperAdmin) {
     return NextResponse.json({ error: "Forbidden" }, { status: 403 });
@@ -323,7 +409,12 @@ export async function DELETE(request: Request) {
     listCompanies(fallbackId),
     listInvoices(fallbackId),
   ]);
-  const token = createSessionToken(ctx.user.id, ctx.user.username, fallbackId);
+  const token = createSessionToken(
+    ctx.user.id,
+    ctx.user.username,
+    fallbackId,
+    ctx.user.sessionVersion
+  );
   const res = NextResponse.json({
     activeWorkspace: workspaces.find((w) => w.id === fallbackId) || workspaces[0],
     workspaces,

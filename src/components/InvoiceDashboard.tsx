@@ -48,6 +48,7 @@ interface InvoiceDashboardProps {
   initialData: BootstrapPayload;
   todayYmd: string;
   onLogout: () => Promise<void>;
+  onLogoutAllDevices: () => Promise<void>;
 }
 
 type DashboardTab = "invoices" | "companies" | "reports" | "security";
@@ -56,6 +57,7 @@ export function InvoiceDashboard({
   initialData,
   todayYmd,
   onLogout,
+  onLogoutAllDevices,
 }: InvoiceDashboardProps) {
   const [user, setUser] = useState<AdminUserPublic>(initialData.user);
   const [activeWorkspace, setActiveWorkspace] = useState<WorkspaceSummary>(
@@ -470,6 +472,7 @@ export function InvoiceDashboard({
             workspaces={workspaces}
             profile={profile}
             passkeys={passkeys}
+            onLogoutAllDevices={onLogoutAllDevices}
             onProfileSaved={(next, msg) => {
               setProfile(next);
               showToast(msg);

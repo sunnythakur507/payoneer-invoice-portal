@@ -202,12 +202,124 @@ export function ReportsPanel({
     };
   }, [filtered]);
 
+  const lifetimeAndYearlyByCompany = useMemo(() => {
+    interface YearRow {
+      year: string;
+      count: number;
+      hours: number;
+      inr: number;
+      paidByCurrency: Map<CurrencyCode, number>;
+      pendingByCurrency: Map<CurrencyCode, number>;
+    }
+    interface CompanyLedger {
+      companyName: string;
+      count: number;
+      hours: number;
+      lifetimeInr: number;
+      paidByCurrency: Map<CurrencyCode, number>;
+      pendingByCurrency: Map<CurrencyCode, number>;
+      years: YearRow[];
+    }
+
+    const map = new Map<string, Omit<CompanyLedger, "years"> & { yearMap: Map<string, YearRow> }>();
+
+    // Seed all known companies so even 0-invoice companies appear if needed
+    for (const c of companies) {
+      map.set(c.name.toLowerCase(), {
+        companyName: c.name,
+        count: 0,
+        hours: 0,
+        lifetimeInr: 0,
+        paidByCurrency: new Map(),
+        pendingByCurrency: new Map(),
+        yearMap: new Map(),
+      });
+    }
+
+    for (const inv of invoices) {
+      if (statusScope === "completed" && inv.paymentStatus !== "completed") {
+        continue;
+      }
+      const key = inv.clientCompany.trim().toLowerCase();
+      const entry = map.get(key) || {
+        companyName: inv.clientCompany,
+        count: 0,
+        hours: 0,
+        lifetimeInr: 0,
+        paidByCurrency: new Map(),
+        pendingByCurrency: new Map(),
+        yearMap: new Map(),
+      };
+
+      const { year } = extractYearMonth(inv);
+      const yr = entry.yearMap.get(year) || {
+        year,
+        count: 0,
+        hours: 0,
+        inr: 0,
+        paidByCurrency: new Map(),
+        pendingByCurrency: new Map(),
+      };
+
+      entry.count += 1;
+      entry.hours += inv.totalHours;
+      yr.count += 1;
+      yr.hours += inv.totalHours;
+
+      if (inv.paymentStatus === "completed") {
+        entry.paidByCurrency.set(
+          inv.currency,
+          (entry.paidByCurrency.get(inv.currency) || 0) + inv.totalAmount
+        );
+        yr.paidByCurrency.set(
+          inv.currency,
+          (yr.paidByCurrency.get(inv.currency) || 0) + inv.totalAmount
+        );
+        const inrVal = inv.receivedInrAmount || 0;
+        entry.lifetimeInr += inrVal;
+        yr.inr += inrVal;
+      } else {
+        entry.pendingByCurrency.set(
+          inv.currency,
+          (entry.pendingByCurrency.get(inv.currency) || 0) + inv.totalAmount
+        );
+        yr.pendingByCurrency.set(
+          inv.currency,
+          (yr.pendingByCurrency.get(inv.currency) || 0) + inv.totalAmount
+        );
+      }
+
+      entry.yearMap.set(year, yr);
+      map.set(key, entry);
+    }
+
+    return Array.from(map.values())
+      .map<CompanyLedger>((e) => ({
+        companyName: e.companyName,
+        count: e.count,
+        hours: e.hours,
+        lifetimeInr: e.lifetimeInr,
+        paidByCurrency: e.paidByCurrency,
+        pendingByCurrency: e.pendingByCurrency,
+        years: Array.from(e.yearMap.values()).sort((a, b) =>
+          b.year.localeCompare(a.year)
+        ),
+      }))
+      .sort((a, b) => b.lifetimeInr - a.lifetimeInr || b.count - a.count);
+  }, [invoices, companies, statusScope]);
+
   const periodLabel =
     selectedYear === "all"
       ? "All Years"
       : selectedMonth === "all"
         ? `Full Year ${selectedYear}`
         : `${MONTH_NAMES.find((m) => m.num === selectedMonth)?.label || selectedMonth} ${selectedYear}`;
+
+  const csvSafe = (raw: string | number | null | undefined) => {
+    const str = String(raw ?? "");
+    const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    return `"${safe.replaceAll('"', '""')}"`;
+  };
 
   const handleDownloadCsv = () => {
     const headers = [
@@ -227,16 +339,16 @@ export function ReportsPanel({
     const rows = filtered.map((inv) =>
       [
         inv.invoiceNumber,
-        inv.submittedDate,
-        `"${inv.clientCompany.replaceAll('"', '""')}"`,
-        `"${inv.clientCountry.replaceAll('"', '""')}"`,
-        `"${inv.projectName.replaceAll('"', '""')}"`,
+        csvSafe(inv.submittedDate),
+        csvSafe(inv.clientCompany),
+        csvSafe(inv.clientCountry),
+        csvSafe(inv.projectName),
         inv.totalHours,
         inv.currency,
         inv.totalAmount,
         inv.paymentStatus,
-        `"${inv.payoneerRef}"`,
-        inv.paymentReceivedDate || "",
+        csvSafe(inv.payoneerRef),
+        csvSafe(inv.paymentReceivedDate || ""),
         inv.receivedInrAmount ?? "",
       ].join(",")
     );
@@ -518,6 +630,114 @@ export function ReportsPanel({
             })}
           </div>
         </div>
+      </div>
+
+      {/* Per-Company Lifetime & Year-by-Year Earnings Ledger */}
+      <div className="rounded-xl border border-slate-200 bg-white p-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div>
+            <h3 className="text-sm font-bold text-slate-900">
+              All Companies: Lifetime &amp; Per-Year Earnings
+            </h3>
+            <p className="text-[11px] text-slate-500">
+              View every company&apos;s lifetime revenue and year-by-year breakdown. Click any year pill to filter the report above.
+            </p>
+          </div>
+        </div>
+
+        {lifetimeAndYearlyByCompany.length === 0 ? (
+          <p className="py-6 text-center text-xs text-slate-500">
+            No companies or invoices recorded yet.
+          </p>
+        ) : (
+          <div className="mt-4 grid gap-4 md:grid-cols-2">
+            {lifetimeAndYearlyByCompany.map((comp) => {
+              const paidStr = Array.from(comp.paidByCurrency.entries())
+                .map(([cur, amt]) => formatPdfTotal(amt, cur))
+                .join(" + ");
+              const pendStr = Array.from(comp.pendingByCurrency.entries())
+                .map(([cur, amt]) => formatPdfTotal(amt, cur))
+                .join(" + ");
+
+              return (
+                <div
+                  key={comp.companyName}
+                  className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div>
+                      <p className="text-sm font-bold text-slate-900">
+                        {comp.companyName}
+                      </p>
+                      <p className="text-[11px] text-slate-500">
+                        Lifetime: {comp.count} invoices • {comp.hours} hrs
+                      </p>
+                    </div>
+                    <div className="text-right font-mono">
+                      <p className="text-sm font-bold text-emerald-700">
+                        ₹{comp.lifetimeInr.toLocaleString("en-IN")}
+                      </p>
+                      <p className="text-[11px] font-semibold text-slate-800">
+                        {paidStr || "0"}
+                        {pendStr ? ` (+${pendStr} pend)` : ""}
+                      </p>
+                    </div>
+                  </div>
+
+                  {comp.years.length > 0 ? (
+                    <div className="flex flex-wrap gap-2 border-t border-slate-200/80 pt-2.5">
+                      {comp.years.map((yr) => {
+                        const yPaid = Array.from(yr.paidByCurrency.entries())
+                          .map(([cur, amt]) => formatPdfTotal(amt, cur))
+                          .join(" + ");
+                        const yPend = Array.from(yr.pendingByCurrency.entries())
+                          .map(([cur, amt]) => formatPdfTotal(amt, cur))
+                          .join(" + ");
+                        const isSelected =
+                          selectedYear === yr.year &&
+                          selectedCompany === comp.companyName;
+
+                        return (
+                          <button
+                            key={yr.year}
+                            type="button"
+                            onClick={() => {
+                              setSelectedCompany(comp.companyName);
+                              setSelectedYear(yr.year);
+                              setSelectedMonth("all");
+                            }}
+                            className={`rounded-lg border px-2.5 py-1.5 text-left text-[11px] transition ${
+                              isSelected
+                                ? "border-[#1F2A8A] bg-indigo-50 text-[#1F2A8A]"
+                                : "border-slate-200 bg-white text-slate-700 hover:border-slate-300"
+                            }`}
+                          >
+                            <span className="font-mono font-bold text-slate-900">
+                              {yr.year}:
+                            </span>{" "}
+                            <span className="font-mono font-semibold">
+                              {yPaid || yPend || "-"}
+                            </span>
+                            {yPaid && yPend ? (
+                              <span className="text-amber-700"> (+{yPend})</span>
+                            ) : null}{" "}
+                            <span className="font-mono text-emerald-700">
+                              • ₹{yr.inr.toLocaleString("en-IN")}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-[11px] text-slate-400">
+                      No invoices billed yet for this company.
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        )}
       </div>
     </div>
   );

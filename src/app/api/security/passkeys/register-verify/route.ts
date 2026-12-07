@@ -2,6 +2,7 @@ import { cookies } from "next/headers";
 import { NextResponse } from "next/server";
 import { verifyRegistrationResponse } from "@simplewebauthn/server";
 import type { RegistrationResponseJSON } from "@simplewebauthn/server";
+import { rejectCrossSite } from "@/lib/auth";
 import {
   getNeonSql,
   listUserPasskeys,
@@ -10,6 +11,9 @@ import {
 import { resolveWebAuthnRp } from "@/lib/webauthnConfig";
 
 export async function POST(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   const ctx = await requireAuthenticatedContext();
   if (!ctx) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });

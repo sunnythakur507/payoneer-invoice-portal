@@ -1,28 +1,33 @@
 import { NextResponse } from "next/server";
 import {
-  checkLoginRateLimit,
-  clearLoginRateLimit,
   createPending2faToken,
   createPendingPasskeyToken,
   createSessionToken,
+  getClientIp,
   PENDING_2FA_COOKIE_NAME,
   PENDING_CHALLENGE_MAX_AGE,
   PENDING_PASSKEY_COOKIE_NAME,
-  recordFailedLogin,
+  rejectCrossSite,
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE,
   verifyPassword,
 } from "@/lib/auth";
 import {
+  checkDbLoginRateLimit,
+  clearDbLoginRateLimit,
   findAdminByUsername,
   hasDatabaseUrl,
   listUserPasskeySecrets,
   loadBootstrapForUser,
   mapAdminUserPublic,
   MissingNeonConfigError,
+  recordDbFailedLogin,
 } from "@/lib/neonDb";
 
 export async function POST(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   if (!hasDatabaseUrl()) {
     return NextResponse.json(
       {
@@ -42,10 +47,9 @@ export async function POST(request: Request) {
     const username = (body.username || "").trim().toLowerCase();
     const password = body.password || "";
 
-    const ip =
-      request.headers.get("x-forwarded-for")?.split(",")[0]?.trim() || "local";
+    const ip = getClientIp(request);
     const rateKey = `${ip}:${username}`;
-    const limit = checkLoginRateLimit(rateKey);
+    const limit = await checkDbLoginRateLimit(rateKey);
     if (!limit.allowed) {
       return NextResponse.json(
         {
@@ -67,14 +71,14 @@ export async function POST(request: Request) {
       !user ||
       !verifyPassword(password, user.password_salt, user.password_hash)
     ) {
-      recordFailedLogin(rateKey);
+      await recordDbFailedLogin(rateKey);
       return NextResponse.json(
         { error: "Invalid username or password." },
         { status: 401 }
       );
     }
 
-    clearLoginRateLimit(rateKey);
+    await clearDbLoginRateLimit(rateKey);
     const workspaceId = user.workspace_id || "ws-sunny";
 
     // Strict Zero-Trust Hardware Biometric Gate (requires Face ID / Touch ID after password)
@@ -126,7 +130,12 @@ export async function POST(request: Request) {
       user as unknown as Record<string, unknown>
     );
     const bootstrap = await loadBootstrapForUser(publicUser, workspaceId);
-    const token = createSessionToken(user.id, user.username, workspaceId);
+    const token = createSessionToken(
+      user.id,
+      user.username,
+      workspaceId,
+      Number(user.session_version) || 1
+    );
     const res = NextResponse.json({
       requires2fa: false,
       user: publicUser,

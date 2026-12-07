@@ -1,7 +1,9 @@
 import crypto from "node:crypto";
 import { NextResponse } from "next/server";
 import { generateRegistrationOptions } from "@simplewebauthn/server";
+import { rejectCrossSite, verifyPassword } from "@/lib/auth";
 import {
+  findAdminById,
   getNeonSql,
   listUserPasskeySecrets,
   requireAuthenticatedContext,
@@ -9,12 +11,37 @@ import {
 import { resolveWebAuthnRp } from "@/lib/webauthnConfig";
 
 export async function POST(request: Request) {
+  const blocked = rejectCrossSite(request);
+  if (blocked) return blocked;
+
   const ctx = await requireAuthenticatedContext();
   if (!ctx) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
   try {
+    const body = (await request.json().catch(() => ({}))) as {
+      currentPassword?: string;
+    };
+    const userRow = await findAdminById(ctx.user.id);
+    if (
+      !userRow ||
+      !body.currentPassword ||
+      !verifyPassword(
+        body.currentPassword,
+        userRow.password_salt,
+        userRow.password_hash
+      )
+    ) {
+      return NextResponse.json(
+        {
+          error:
+            "Enter your current password to register a new Face ID / Touch ID passkey.",
+        },
+        { status: 401 }
+      );
+    }
+
     const { rpID, rpName } = resolveWebAuthnRp(request);
     const existingKeys = await listUserPasskeySecrets(ctx.user.id);
 

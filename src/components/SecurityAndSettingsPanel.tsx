@@ -48,6 +48,7 @@ interface SecurityAndSettingsPanelProps {
     msg: string
   ) => void;
   onWorkspaceReplaced: (payload: Partial<BootstrapPayload>, msg: string) => void;
+  onLogoutAllDevices: () => Promise<void>;
 }
 
 export function SecurityAndSettingsPanel({
@@ -60,6 +61,7 @@ export function SecurityAndSettingsPanel({
   on2faChanged,
   onPasskeysUpdated,
   onWorkspaceReplaced,
+  onLogoutAllDevices,
 }: SecurityAndSettingsPanelProps) {
   // Profile & password state
   const [fullName, setFullName] = useState(profile.fullName);
@@ -76,6 +78,7 @@ export function SecurityAndSettingsPanel({
     profile.defaultHourlyRate
   );
   const [payoneerEmail, setPayoneerEmail] = useState(profile.payoneerEmail);
+  const [currentPasswordForProfile, setCurrentPasswordForProfile] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [savingProfile, setSavingProfile] = useState(false);
 
@@ -100,11 +103,27 @@ export function SecurityAndSettingsPanel({
   const [creatingWs, setCreatingWs] = useState(false);
 
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [webhookAuthPwd, setWebhookAuthPwd] = useState("");
+  const [revealedWebhookSecret, setRevealedWebhookSecret] = useState<string | null>(
+    null
+  );
+  const [webhookBusy, setWebhookBusy] = useState(false);
+  const [revokingSessions, setRevokingSessions] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   // Face ID / Biometric Passkey enrollment state
   const [newDeviceName, setNewDeviceName] = useState("Sunny iPhone / MacBook");
+  const [enrollPassword, setEnrollPassword] = useState("");
   const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [pendingPolicyAction, setPendingPolicyAction] = useState<{
+    patch: {
+      requirePasskeyAfterPassword?: boolean;
+      passkeyBypassesTotp?: boolean;
+    };
+    successMsg: string;
+    label: string;
+  } | null>(null);
+  const [policyConfirmPwd, setPolicyConfirmPwd] = useState("");
   const [enrollStage, setEnrollStage] = useState<
     "idle" | "preparing" | "waiting_sensor" | "saving" | "verified"
   >("idle");
@@ -136,19 +155,27 @@ export function SecurityAndSettingsPanel({
           defaultCurrency,
           defaultHourlyRate,
           payoneerEmail,
+          currentPassword: currentPasswordForProfile || undefined,
           newPassword: newPassword.trim() || undefined,
         }),
       });
       const json = (await res.json()) as {
         profile?: IssuerProfile;
+        passwordRotated?: boolean;
         error?: string;
       };
       if (!res.ok || !json.profile) {
         setError(json.error || "Could not update profile.");
         return;
       }
+      setCurrentPasswordForProfile("");
       setNewPassword("");
-      onProfileSaved(json.profile, "✓ Issuer profile & security updated in Neon DB");
+      onProfileSaved(
+        json.profile,
+        json.passwordRotated
+          ? "✓ Password rotated & older sessions invalidated in Neon DB"
+          : "✓ Issuer profile & security updated in Neon DB"
+      );
     } finally {
       setSavingProfile(false);
     }
@@ -302,6 +329,12 @@ export function SecurityAndSettingsPanel({
   };
 
   const handleRegisterPasskey = async () => {
+    if (!enrollPassword) {
+      setError(
+        "Enter your current login password first before registering Face ID / Touch ID."
+      );
+      return;
+    }
     setPasskeyBusy(true);
     setEnrollStage("preparing");
     setLastEnrolledDevice(null);
@@ -309,6 +342,8 @@ export function SecurityAndSettingsPanel({
     try {
       const optRes = await fetch("/api/security/passkeys/register-options", {
         method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ currentPassword: enrollPassword }),
       });
       const optJson = (await optRes.json()) as {
         options?: PublicKeyCredentialCreationOptionsJSON;
@@ -345,6 +380,7 @@ export function SecurityAndSettingsPanel({
         return;
       }
 
+      setEnrollPassword("");
       setEnrollStage("verified");
       setLastEnrolledDevice(verJson.passkeys[0] || null);
       onPasskeysUpdated(
@@ -375,6 +411,7 @@ export function SecurityAndSettingsPanel({
     patch: {
       requirePasskeyAfterPassword?: boolean;
       passkeyBypassesTotp?: boolean;
+      currentPassword?: string;
     },
     successMsg: string
   ) => {
@@ -390,12 +427,15 @@ export function SecurityAndSettingsPanel({
         passkeys?: PasskeyDevicePublic[];
         requirePasskeyAfterPassword?: boolean;
         passkeyBypassesTotp?: boolean;
+        requiresPassword?: boolean;
         error?: string;
       };
       if (!res.ok) {
         setError(json.error || "Could not update policy.");
         return;
       }
+      setPendingPolicyAction(null);
+      setPolicyConfirmPwd("");
       onPasskeysUpdated(
         json.passkeys || passkeys,
         {
@@ -406,6 +446,50 @@ export function SecurityAndSettingsPanel({
       );
     } finally {
       setPasskeyBusy(false);
+    }
+  };
+
+  const handleWebhookSecretAction = async (
+    action: "reveal_secret" | "rotate_secret"
+  ) => {
+    if (!webhookAuthPwd) {
+      setError("Enter your current password to access or rotate the webhook secret.");
+      return;
+    }
+    setWebhookBusy(true);
+    setError(null);
+    try {
+      const res = await fetch("/api/workspaces", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action, currentPassword: webhookAuthPwd }),
+      });
+      const json = (await res.json()) as {
+        webhookSecret?: string;
+        webhookSecretPreview?: string;
+        error?: string;
+      };
+      if (!res.ok || !json.webhookSecret) {
+        setError(json.error || "Could not verify password.");
+        return;
+      }
+      setRevealedWebhookSecret(json.webhookSecret);
+      setWebhookAuthPwd("");
+      if (json.webhookSecretPreview) {
+        onWorkspaceReplaced(
+          {
+            activeWorkspace: {
+              ...activeWorkspace,
+              webhookSecretPreview: json.webhookSecretPreview,
+            },
+          },
+          action === "rotate_secret"
+            ? "✓ Webhook secret rotated securely"
+            : "✓ Webhook secret unlocked"
+        );
+      }
+    } finally {
+      setWebhookBusy(false);
     }
   };
 
@@ -483,12 +567,19 @@ export function SecurityAndSettingsPanel({
           </span>
         </div>
 
-        <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center">
+        <div className="grid gap-2.5 sm:grid-cols-3 sm:items-center">
           <input
             value={newDeviceName}
             onChange={(e) => setNewDeviceName(e.target.value)}
             placeholder="Device label (e.g. Sunny iPhone Face ID)"
-            className="min-h-[42px] flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+            className="min-h-[42px] rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
+          />
+          <input
+            type="password"
+            value={enrollPassword}
+            onChange={(e) => setEnrollPassword(e.target.value)}
+            placeholder="Current Password (required)"
+            className="min-h-[42px] rounded-lg border border-slate-300 px-3 py-2 text-xs text-slate-900"
           />
           <button
             type="button"
@@ -663,11 +754,18 @@ export function SecurityAndSettingsPanel({
                 disabled={passkeyBusy}
                 onClick={() => {
                   const nextVal = !user.requirePasskeyAfterPassword;
+                  if (!nextVal) {
+                    setPolicyConfirmPwd("");
+                    setPendingPolicyAction({
+                      patch: { requirePasskeyAfterPassword: false },
+                      successMsg: "Strict Hardware MFA turned off",
+                      label: "Confirm password to disable Strict Anti-Hack Lock",
+                    });
+                    return;
+                  }
                   void handleUpdatePasskeyPolicy(
-                    { requirePasskeyAfterPassword: nextVal },
-                    nextVal
-                      ? "✓ Strict Mode Active: Password login also requires Face ID"
-                      : "Strict Hardware MFA turned off"
+                    { requirePasskeyAfterPassword: true },
+                    "✓ Strict Mode Active: Password login also requires Face ID"
                   );
                 }}
                 className={`min-h-[38px] shrink-0 rounded-lg px-3.5 py-1.5 font-semibold transition ${
@@ -700,11 +798,19 @@ export function SecurityAndSettingsPanel({
             disabled={passkeyBusy}
             onClick={() => {
               const nextVal = !user.passkeyBypassesTotp;
+              if (nextVal) {
+                setPolicyConfirmPwd("");
+                setPendingPolicyAction({
+                  patch: { passkeyBypassesTotp: true },
+                  successMsg:
+                    "✓ 1-Tap Face ID ON: Face ID logs in directly without asking 2FA",
+                  label: "Confirm password to allow 1-Tap Face ID bypass of 2FA",
+                });
+                return;
+              }
               void handleUpdatePasskeyPolicy(
-                { passkeyBypassesTotp: nextVal },
-                nextVal
-                  ? "✓ 1-Tap Face ID ON: Face ID logs in directly without asking 2FA"
-                  : "✓ Maximum Security: Both Face ID + Google Authenticator 2FA required"
+                { passkeyBypassesTotp: false },
+                "✓ Maximum Security: Both Face ID + Google Authenticator 2FA required"
               );
             }}
             className={`min-h-[38px] shrink-0 rounded-lg px-3.5 py-1.5 font-semibold transition ${
@@ -716,6 +822,67 @@ export function SecurityAndSettingsPanel({
             {user.passkeyBypassesTotp
               ? "1-Tap Face ID ON ✓"
               : "Face ID + 2FA Required"}
+          </button>
+        </div>
+
+        {pendingPolicyAction ? (
+          <form
+            onSubmit={(e) => {
+              e.preventDefault();
+              void handleUpdatePasskeyPolicy(
+                {
+                  ...pendingPolicyAction.patch,
+                  currentPassword: policyConfirmPwd,
+                },
+                pendingPolicyAction.successMsg
+              );
+            }}
+            className="flex flex-col gap-2 rounded-lg border border-amber-300 bg-amber-50 p-3 sm:flex-row sm:items-center text-xs"
+          >
+            <input
+              type="password"
+              required
+              value={policyConfirmPwd}
+              onChange={(e) => setPolicyConfirmPwd(e.target.value)}
+              placeholder={pendingPolicyAction.label}
+              className="min-h-[38px] flex-1 rounded border border-amber-300 bg-white px-3 py-1.5"
+            />
+            <button
+              type="submit"
+              disabled={passkeyBusy}
+              className="min-h-[38px] rounded bg-amber-900 px-3.5 py-1.5 font-semibold text-white"
+            >
+              Confirm Change
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingPolicyAction(null)}
+              className="min-h-[38px] rounded border border-slate-300 bg-white px-3 py-1.5 font-semibold text-slate-700"
+            >
+              Cancel
+            </button>
+          </form>
+        ) : null}
+
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50/50 p-3 text-xs">
+          <div>
+            <p className="font-semibold text-slate-900">
+              Active Session Control (Version #{user.sessionVersion})
+            </p>
+            <p className="text-[11px] text-slate-600">
+              If a session cookie is ever exposed on another device, revoke all logged-in sessions immediately.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={revokingSessions}
+            onClick={() => {
+              setRevokingSessions(true);
+              void onLogoutAllDevices().finally(() => setRevokingSessions(false));
+            }}
+            className="min-h-[36px] shrink-0 rounded-lg border border-rose-300 bg-white px-3 py-1.5 font-semibold text-rose-700 hover:bg-rose-50 disabled:opacity-60"
+          >
+            {revokingSessions ? "Revoking..." : "Logout All Devices"}
           </button>
         </div>
 
@@ -917,13 +1084,40 @@ export function SecurityAndSettingsPanel({
             </div>
           </div>
 
-          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-1.5">
-            <span className="font-semibold text-slate-600">
-              Header Secret (x-webhook-secret / HMAC)
-            </span>
-            <p className="select-all truncate rounded bg-white px-2.5 py-2 font-mono text-[11px] font-bold text-slate-900">
-              {activeWorkspace.webhookSecret}
-            </p>
+          <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-slate-600">
+                Header Secret (x-webhook-secret / HMAC)
+              </span>
+              <span className="font-mono text-[11px] font-bold text-slate-800">
+                {revealedWebhookSecret || activeWorkspace.webhookSecretPreview}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <input
+                type="password"
+                value={webhookAuthPwd}
+                onChange={(e) => setWebhookAuthPwd(e.target.value)}
+                placeholder="Password to reveal/rotate"
+                className="min-h-[34px] flex-1 rounded border border-slate-300 bg-white px-2.5 text-[11px]"
+              />
+              <button
+                type="button"
+                disabled={webhookBusy}
+                onClick={() => void handleWebhookSecretAction("reveal_secret")}
+                className="min-h-[34px] rounded border border-slate-300 bg-white px-2.5 text-[11px] font-semibold text-slate-800 hover:bg-slate-100"
+              >
+                Reveal
+              </button>
+              <button
+                type="button"
+                disabled={webhookBusy}
+                onClick={() => void handleWebhookSecretAction("rotate_secret")}
+                className="min-h-[34px] rounded bg-slate-900 px-2.5 text-[11px] font-semibold text-white hover:bg-black"
+              >
+                Rotate
+              </button>
+            </div>
           </div>
         </div>
 
@@ -1044,19 +1238,29 @@ export function SecurityAndSettingsPanel({
                 className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
             </div>
-            <div>
+            <div className="sm:col-span-2">
               <label className="flex items-center gap-1 font-semibold text-slate-700">
                 <KeyRound className="h-3.5 w-3.5" />
-                <span>Update Login Password (Optional, min 6 chars)</span>
+                <span>Update Login Password (Optional, min 10 chars — requires current password)</span>
               </label>
-              <input
-                type="password"
-                autoComplete="new-password"
-                value={newPassword}
-                onChange={(e) => setNewPassword(e.target.value)}
-                placeholder="Leave blank to keep unchanged"
-                className="mt-1 min-h-[42px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
-              />
+              <div className="mt-1 grid gap-2 sm:grid-cols-2">
+                <input
+                  type="password"
+                  autoComplete="current-password"
+                  value={currentPasswordForProfile}
+                  onChange={(e) => setCurrentPasswordForProfile(e.target.value)}
+                  placeholder="Current password (if changing)"
+                  className="min-h-[42px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+                <input
+                  type="password"
+                  autoComplete="new-password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  placeholder="New password (min 10 chars)"
+                  className="min-h-[42px] w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
             </div>
           </div>
 
@@ -1212,7 +1416,7 @@ export function SecurityAndSettingsPanel({
                 type="password"
                 value={tenantPassword}
                 onChange={(e) => setTenantPassword(e.target.value)}
-                placeholder="Client Password (min 6 chars)"
+                placeholder="Client Password (min 10 chars)"
                 className="min-h-[40px] rounded-lg border border-slate-300 bg-white px-3 py-1.5"
               />
               <button

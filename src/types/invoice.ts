@@ -91,7 +91,7 @@ export interface WorkspaceSummary {
   slug: string;
   displayName: string;
   isDemo: boolean;
-  webhookSecret: string;
+  webhookSecretPreview: string;
   createdAt: string;
 }
 
@@ -113,6 +113,7 @@ export interface AdminUserPublic {
   totpEnabled: boolean;
   requirePasskeyAfterPassword: boolean;
   passkeyBypassesTotp: boolean;
+  sessionVersion: number;
   createdAt: string;
 }
 
